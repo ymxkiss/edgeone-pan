@@ -61,7 +61,14 @@ async function request(method, url, { body, headers = {}, raw = false } = {}) {
   if (!res.ok) {
     throw new ApiError(json?.error?.code || "ERROR", json?.error?.message || `请求失败 (${res.status})`, res.status);
   }
-  return json?.data;
+  if (!json || typeof json !== "object" || !Object.prototype.hasOwnProperty.call(json, "data")) {
+    const isHtml = /text\/html/i.test(res.headers.get("content-type") || "");
+    const hint = isHtml
+      ? "接口返回了网页而非 JSON，通常是云函数未生效、路由未命中或预览链接访问门禁拦截"
+      : "服务端未返回有效数据";
+    throw new ApiError("BAD_RESPONSE", `${hint} (HTTP ${res.status})，请检查部署状态`, res.status);
+  }
+  return json.data;
 }
 
 export const api = {

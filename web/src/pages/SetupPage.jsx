@@ -4,7 +4,7 @@ import { toast } from "sonner";
 import { AuthCard } from "@/components/AuthCard";
 import { FullPageSpinner } from "@/components/ui/misc";
 import { useAuth } from "@/context/AuthContext";
-import { api, errorMessage } from "@/lib/api";
+import { api, ApiError, errorMessage } from "@/lib/api";
 import { t } from "@/lib/i18n";
 
 export function SetupPage() {
@@ -19,6 +19,7 @@ export function SetupPage() {
     setPending(true);
     try {
       const res = await api.auth.setup(username, password);
+      if (!res?.token) throw new ApiError("BAD_RESPONSE", "创建管理员失败：服务端未返回登录凭证");
       signIn(res.token, res.user);
       await refreshInfo();
       toast.success(t("管理员创建成功"));
