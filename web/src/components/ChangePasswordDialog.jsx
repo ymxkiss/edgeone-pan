@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog } from "@/components/ui/dialog";
 import { Field, Input } from "@/components/ui/input";
 import { useAuth } from "@/context/AuthContext";
-import { api, errorMessage } from "@/lib/api";
+import { api, ApiError, errorMessage } from "@/lib/api";
 import { t } from "@/lib/i18n";
 
 export function ChangePasswordDialog({ open, onOpenChange }) {
@@ -32,6 +32,7 @@ export function ChangePasswordDialog({ open, onOpenChange }) {
     setPending(true);
     try {
       const res = await api.auth.password(oldPassword, newPassword);
+      if (!res?.token) throw new ApiError("BAD_RESPONSE", "修改密码失败：服务端未返回登录凭证");
       signIn(res.token, user);
       toast.success(t("密码修改成功"));
       close();
