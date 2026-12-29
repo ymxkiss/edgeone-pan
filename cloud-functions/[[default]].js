@@ -4416,7 +4416,7 @@ function createApp() {
   return app2;
 }
 var app = createApp();
-function onRequest(context) {
+export default function onRequest(context) {
   const request = context.request;
   const env = context.env || {};
   const url = new URL(request.url);
@@ -4425,8 +4425,4 @@ function onRequest(context) {
   }
   return app.fetch(request, env, context);
 }
-export {
-  app,
-  createApp,
-  onRequest as default
-};
+export { app, createApp, onRequest };
