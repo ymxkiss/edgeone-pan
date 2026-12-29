@@ -8,15 +8,17 @@
  */
 
 import { build } from "esbuild";
+import fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
 const projectRoot = path.resolve(rootDir, "..");
+const outfile = path.resolve(projectRoot, "cloud-functions/[[default]].js");
 
 await build({
   entryPoints: [path.resolve(projectRoot, "server/index.js")],
-  outfile: path.resolve(projectRoot, "cloud-functions/[[default]].js"),
+  outfile,
   bundle: true,
   format: "esm",
   platform: "node",
@@ -29,5 +31,14 @@ await build({
   },
   logLevel: "info",
 });
+
+// EdgeOne Makers scans the function source for `export default function onRequest`.
+// esbuild emits `function onRequest` + `export { onRequest as default }`, which is
+// valid ESM but can be missed by simple export detection. Normalize to the exact
+// documented handler signature while keeping a named `onRequest` export too.
+let code = await fs.readFile(outfile, "utf8");
+code = code.replace(/\bfunction onRequest\(context\) \{/, "export default function onRequest(context) {");
+code = code.replace(/export\s*\{[^}]*\}\s*;?\s*$/, "export { app, createApp, onRequest };\n");
+await fs.writeFile(outfile, code, "utf8");
 
 console.log("✓ cloud-functions/[[default]].js updated");
