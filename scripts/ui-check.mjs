@@ -140,12 +140,22 @@ try {
   await page.waitForSelector("text=EdgeOne Blob");
   await shot("08-mounts");
 
-  // 8. add webdav mount
+  // 8. add webdav mount via the cf-pan style searchable driver picker
   await page.getByRole("link", { name: "添加挂载" }).click();
   await page.waitForURL("**/admin/mounts/new");
-  await page.waitForSelector("text=选择存储驱动");
+  await page.waitForSelector("#driver-search");
+  await page.waitForTimeout(300);
+  const driverOptions = await page.locator("[data-driver]").count();
+  check("driver picker lists 83 storage types", driverOptions === 83, driverOptions);
+  const triggerText = await page.locator("#driver-trigger").innerText();
+  check("driver picker trigger shows total count", triggerText.includes("共 83 种"), triggerText);
   await shot("09-mount-picker");
-  await page.getByRole("button", { name: /WebDAV/ }).first().click();
+  await page.fill("#driver-search", "OpenList");
+  await page.waitForTimeout(250);
+  await shot("09b-mount-search");
+  await page.fill("#driver-search", "WebDAV");
+  await page.waitForTimeout(250);
+  await page.locator('[data-driver="webdav"]').click();
   await page.waitForSelector("#mount-path");
   await page.fill("#mount-path", "/remote");
   await page.fill("#cfg-url", BASE + "/dav/");

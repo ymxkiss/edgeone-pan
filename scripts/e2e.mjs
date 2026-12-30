@@ -4,9 +4,94 @@
  *   node scripts/e2e.mjs
  */
 
+import http from "node:http";
+
 const BASE = process.env.E2E_BASE || "http://127.0.0.1:8787";
 let pass = 0;
 let fail = 0;
+
+function readReqBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+/** Local mock of an OpenList server + an AutoIndex page, so preset/native drivers can be tested offline. */
+async function startMockServers() {
+  const files = new Map([["/115/readme.txt", "hello openlist"]]);
+  let base = "";
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const send = (status, body, headers = {}) => {
+      res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", ...headers });
+      res.end(typeof body === "string" ? body : JSON.stringify(body));
+    };
+    if (url.pathname === "/openlist/api/auth/login") return send(200, { code: 200, data: { token: "mock-token" } });
+    if (url.pathname === "/openlist/api/fs/list") {
+      const body = JSON.parse((await readReqBody(req)).toString("utf8") || "{}");
+      if (body.path === "/115") {
+        const content = [...files.entries()]
+          .filter(([k]) => k.startsWith("/115/") && !k.slice(5).includes("/"))
+          .map(([k, v]) => ({
+            name: k.slice(5),
+            is_dir: false,
+            size: Buffer.byteLength(v),
+            modified: "2026-01-01T00:00:00Z",
+            type: "text",
+          }));
+        content.unshift({ name: "电影", is_dir: true, size: 0, modified: "2026-01-01T00:00:00Z" });
+        return send(200, { code: 200, data: { content } });
+      }
+      return send(200, { code: 200, data: { content: [] } });
+    }
+    if (url.pathname === "/openlist/api/fs/get") {
+      const body = JSON.parse((await readReqBody(req)).toString("utf8") || "{}");
+      if (files.has(body.path)) {
+        const raw = `${base}/openlist/raw${body.path}`;
+        return send(200, { code: 200, data: { raw_url: raw, url: raw } });
+      }
+      return send(200, { code: 500, message: "object not found" });
+    }
+    if (url.pathname === "/openlist/api/fs/mkdir") {
+      await readReqBody(req);
+      return send(200, { code: 200, data: null });
+    }
+    if (url.pathname === "/openlist/api/fs/put" && req.method === "PUT") {
+      const filePath = decodeURIComponent(req.headers["file-path"] || "");
+      const buf = await readReqBody(req);
+      files.set(filePath, buf.toString("utf8"));
+      return send(200, { code: 200, data: null });
+    }
+    if (url.pathname.startsWith("/openlist/raw/")) {
+      const key = decodeURIComponent(url.pathname.slice("/openlist/raw".length));
+      if (!files.has(key)) return send(404, "not found", { "Content-Type": "text/plain" });
+      const buf = Buffer.from(files.get(key));
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Content-Length": String(buf.length) });
+      return res.end(buf);
+    }
+    if (url.pathname === "/index/" || url.pathname === "/index") {
+      return send(
+        200,
+        `<html><body><h1>Index of /index/</h1><a href="../">../</a><a href="hello.txt">hello.txt</a><a href="sub/">sub/</a></body></html>`,
+        { "Content-Type": "text/html; charset=utf-8" },
+      );
+    }
+    if (url.pathname === "/index/hello.txt") {
+      return send(200, "hello autoindex", { "Content-Type": "text/plain; charset=utf-8" });
+    }
+    if (url.pathname === "/index/sub/") {
+      return send(200, `<html><body><a href="../">../</a><a href="inner.txt">inner.txt</a></body></html>`, {
+        "Content-Type": "text/html; charset=utf-8",
+      });
+    }
+    send(404, "not found", { "Content-Type": "text/plain" });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  base = `http://127.0.0.1:${server.address().port}`;
+  return { server, base };
+}
 
 function check(name, cond, extra) {
   if (cond) {
@@ -42,6 +127,7 @@ const encPath = (p) => p.split("/").map(encodeURIComponent).join("/");
 
 async function main() {
   console.log(`\nTesting ${BASE}\n`);
+  const mock = await startMockServers();
 
   /* ------------------------------- public ------------------------------- */
   const info0 = await call("GET", "/api/public/info");
@@ -202,7 +288,18 @@ async function main() {
 
   /* ---------------------------- admin: mounts ---------------------------- */
   const drivers = await call("GET", "/api/admin/drivers", { token });
-  check("admin drivers lists 4 drivers", drivers.status === 200 && drivers.data.length === 4, drivers.data?.map?.((d) => d.name));
+  check("admin drivers lists 83 drivers", drivers.status === 200 && drivers.data.length === 83, drivers.data?.length);
+  const d115 = drivers.data?.find((d) => d.name === "115");
+  check(
+    "driver catalog has 115 preset with OpenList badge",
+    !!d115 && d115.displayName === "115网盘" && d115.badge === "115 Cloud" && d115.mode === "openlist" && d115.config.some((f) => f.key === "url" && f.required),
+    d115 && { name: d115.name, displayName: d115.displayName, badge: d115.badge, mode: d115.mode },
+  );
+  check(
+    "driver catalog includes native github/autoindex/koofr",
+    ["github", "github-releases", "autoindex", "koofr", "webdav", "s3", "openlist", "blob"].every((n) => drivers.data?.some((d) => d.name === n)),
+    drivers.data?.map((d) => d.name).filter((n) => ["github", "autoindex", "koofr"].includes(n)),
+  );
 
   const mounts0 = await call("GET", "/api/admin/mounts", { token });
   check("default blob mount exists at /", mounts0.data?.some((m) => m.path === "/" && m.driver === "blob"), mounts0.data);
@@ -277,6 +374,107 @@ async function main() {
   // duplicate mount path rejected
   const dup = await call("POST", "/api/admin/mounts", { token, body: { path: "/", driver: "blob", config: {} } });
   check("duplicate mount path rejected", dup.status === 409, dup.text);
+
+  /* --------------------- presets & new native drivers --------------------- */
+  // OpenList bridge preset: 115网盘 → local mock OpenList server
+  const mk115 = await call("POST", "/api/admin/mounts", {
+    token,
+    body: {
+      path: "/pan115",
+      driver: "115",
+      config: { url: `${mock.base}/openlist`, username: "admin", password: "ol-password", basePath: "/115" },
+      remark: "115 preset",
+    },
+  });
+  check("create 115 preset mount", mk115.status === 201 && mk115.data?.id, mk115.text);
+  check("115 preset masks OpenList password", mk115.data?.config?.password === "******", mk115.data?.config);
+  const id115 = mk115.data?.id;
+  if (id115) {
+    const t115 = await call("POST", `/api/admin/mounts/${id115}/test`, { token });
+    check("115 preset test ok via OpenList", t115.data?.ok === true && /115网盘/.test(t115.data?.info || ""), t115.data);
+    const l115 = await call("GET", "/api/fs/list?path=/pan115", { token });
+    check(
+      "115 preset lists OpenList content",
+      l115.status === 200 && l115.data?.items?.some((i) => i.name === "电影" && i.isDir) && l115.data?.items?.some((i) => i.name === "readme.txt"),
+      l115.text.slice(0, 300),
+    );
+    const readme = l115.data?.items?.find((i) => i.name === "readme.txt");
+    const dl = readme ? await fetch(`${BASE}${readme.url}`) : { status: 0, text: async () => "" };
+    const dlText = await dl.text();
+    check("115 preset download proxies OpenList link", dl.status === 200 && dlText === "hello openlist", `${dl.status} ${dlText}`);
+    const put115 = await call("PUT", "/api/fs/put", {
+      token,
+      rawBody: new TextEncoder().encode("uploaded via preset"),
+      headers: { "X-Path": encodeURIComponent("/pan115/new.txt"), "Content-Type": "text/plain" },
+    });
+    check("115 preset upload through OpenList", put115.status === 200, put115.text);
+    const l115b = await call("GET", "/api/fs/list?path=/pan115", { token });
+    check("115 preset sees uploaded file", l115b.data?.items?.some((i) => i.name === "new.txt"), l115b.text.slice(0, 300));
+    const del115 = await call("DELETE", `/api/admin/mounts/${id115}`, { token });
+    check("delete 115 preset mount", del115.status === 200, del115.text);
+  }
+
+  // Read-only preset (115分享) enforces read-only capabilities
+  const mkShare = await call("POST", "/api/admin/mounts", {
+    token,
+    body: {
+      path: "/share115",
+      driver: "115-share",
+      config: { url: `${mock.base}/openlist`, username: "admin", password: "ol-password", basePath: "/115" },
+    },
+  });
+  check("create read-only 115-share mount", mkShare.status === 201, mkShare.text);
+  const idShare = mkShare.data?.id;
+  if (idShare) {
+    const lShare = await call("GET", "/api/fs/list?path=/share115", { token });
+    check("read-only preset lists content", lShare.status === 200 && lShare.data?.items?.length > 0, lShare.text.slice(0, 200));
+    check(
+      "read-only preset capabilities disable writes",
+      lShare.data?.capabilities?.upload === false && lShare.data?.capabilities?.mkdir === false,
+      lShare.data?.capabilities,
+    );
+    const mkdirShare = await call("POST", "/api/fs/mkdir", { token, body: { path: "/share115/newdir" } });
+    check("read-only preset rejects mkdir", mkdirShare.status === 403 && mkdirShare.json?.error?.code === "READ_ONLY", mkdirShare.text);
+    const putShare = await call("PUT", "/api/fs/put", {
+      token,
+      rawBody: new TextEncoder().encode("x"),
+      headers: { "X-Path": encodeURIComponent("/share115/x.txt"), "Content-Type": "text/plain" },
+    });
+    check("read-only preset rejects upload", putShare.status === 403 && putShare.json?.error?.code === "READ_ONLY", putShare.text);
+    const delShare = await call("DELETE", `/api/admin/mounts/${idShare}`, { token });
+    check("delete read-only preset mount", delShare.status === 200, delShare.text);
+  }
+
+  // Native AutoIndex driver (read-only HTML directory listing)
+  const mkIndex = await call("POST", "/api/admin/mounts", {
+    token,
+    body: { path: "/index", driver: "autoindex", config: { url: `${mock.base}/index/` } },
+  });
+  check("create autoindex mount", mkIndex.status === 201, mkIndex.text);
+  const idIndex = mkIndex.data?.id;
+  if (idIndex) {
+    const tIndex = await call("POST", `/api/admin/mounts/${idIndex}/test`, { token });
+    check("autoindex test ok", tIndex.data?.ok === true, tIndex.data);
+    const lIndex = await call("GET", "/api/fs/list?path=/index", { token });
+    check(
+      "autoindex lists links",
+      lIndex.status === 200 &&
+        lIndex.data?.items?.some((i) => i.name === "hello.txt" && !i.isDir) &&
+        lIndex.data?.items?.some((i) => i.name === "sub" && i.isDir),
+      lIndex.text.slice(0, 300),
+    );
+    const hello = lIndex.data?.items?.find((i) => i.name === "hello.txt");
+    const dlHello = hello ? await fetch(`${BASE}${hello.url}`) : { status: 0, text: async () => "" };
+    check("autoindex download works", dlHello.status === 200 && (await dlHello.text()) === "hello autoindex", dlHello.status);
+    const lSub = await call("GET", "/api/fs/list?path=/index/sub", { token });
+    check("autoindex subdirectory listing", lSub.status === 200 && lSub.data?.items?.some((i) => i.name === "inner.txt"), lSub.text.slice(0, 200));
+    const delIndex = await call("DELETE", `/api/admin/mounts/${idIndex}`, { token });
+    check("delete autoindex mount", delIndex.status === 200, delIndex.text);
+  }
+
+  // Native GitHub driver config validation (no network needed for invalid config)
+  const badGh = await call("POST", "/api/admin/mounts", { token, body: { path: "/gh", driver: "github", config: { repo: "not-a-repo" } } });
+  check("github driver validates repo format", badGh.status === 400, badGh.text);
 
   /* ------------------------------- users -------------------------------- */
   const mkUser = await call("POST", "/api/admin/users", {
@@ -364,6 +562,7 @@ async function main() {
     check("delete webdav mount", delMount.status === 200, delMount.text);
   }
 
+  mock.server.close();
   console.log(`\nResult: ${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
 }
