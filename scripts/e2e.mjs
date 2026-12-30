@@ -5,6 +5,7 @@
  */
 
 import http from "node:http";
+import net from "node:net";
 
 const BASE = process.env.E2E_BASE || "http://127.0.0.1:8787";
 let pass = 0;
@@ -16,6 +17,185 @@ function readReqBody(req) {
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => resolve(Buffer.concat(chunks)));
   });
+}
+
+/** Tiny in-memory FTP server (plain, passive mode) for exercising the cf-pan FTP plugin + sockets shim. */
+async function startMockFtp() {
+  const files = new Map([
+    ["/hello.txt", Buffer.from("hello ftp world\n")],
+    ["/docs/readme.md", Buffer.from("# readme\n" + "x".repeat(5000))],
+  ]);
+  const dirs = new Set(["/", "/docs"]);
+  const parentOf = (p) => {
+    const i = p.lastIndexOf("/");
+    return i <= 0 ? "/" : p.slice(0, i);
+  };
+  const baseOf = (p) => p.slice(p.lastIndexOf("/") + 1);
+  const norm = (p, cwd) => {
+    const full = p.startsWith("/") ? p : (cwd === "/" ? "" : cwd) + "/" + p;
+    const out = [];
+    for (const seg of full.split("/")) {
+      if (!seg || seg === ".") continue;
+      if (seg === "..") out.pop();
+      else out.push(seg);
+    }
+    return "/" + out.join("/");
+  };
+  const mlsx = (name, p) => {
+    const isDir = dirs.has(p);
+    const mod = "20260102030405";
+    return isDir ? `type=dir;modify=${mod}; ${name}` : `type=file;size=${files.get(p).length};modify=${mod}; ${name}`;
+  };
+
+  const server = net.createServer((sock) => {
+    let buf = Buffer.alloc(0);
+    let cwd = "/";
+    let rnfr = null;
+    let rest = 0;
+    let dataServer = null;
+    let dataReady = null;
+    const send = (line) => sock.write(line + "\r\n");
+    const openPassive = () =>
+      new Promise((resolve) => {
+        let resolveData;
+        dataReady = new Promise((r) => (resolveData = r));
+        dataServer = net.createServer((ds) => {
+          dataServer.close();
+          dataServer = null;
+          ds.on("error", () => {});
+          resolveData(ds);
+        });
+        dataServer.listen(0, "127.0.0.1", () => resolve(dataServer.address().port));
+      });
+    const transfer = async (verb, arg) => {
+      const p = norm(arg || ".", cwd);
+      const ds = await dataReady;
+      const done = () => new Promise((r) => (ds.destroyed ? r() : ds.once("close", r)));
+      if (verb === "MLSD") {
+        if (!dirs.has(p)) return send("550 no such directory");
+        const lines = [mlsx(".", p), mlsx("..", p)];
+        for (const d of dirs) if (d !== p && parentOf(d) === p) lines.push(mlsx(baseOf(d), d));
+        for (const f of files.keys()) if (parentOf(f) === p) lines.push(mlsx(baseOf(f), f));
+        send("150 opening data");
+        ds.end(lines.join("\r\n") + "\r\n");
+        await done();
+        return send("226 complete");
+      }
+      if (verb === "RETR") {
+        if (!files.has(p)) return send("550 no such file");
+        send("150 opening data");
+        ds.end(files.get(p).subarray(rest));
+        rest = 0;
+        await done();
+        return send("226 complete");
+      }
+      if (verb === "STOR") {
+        send("150 ok to send");
+        const chunks = [];
+        ds.on("data", (c) => chunks.push(c));
+        await done();
+        files.set(p, Buffer.concat(chunks));
+        return send("226 complete");
+      }
+      send("502 not implemented");
+    };
+    const handle = async (line) => {
+      const sp = line.indexOf(" ");
+      const verb = (sp < 0 ? line : line.slice(0, sp)).toUpperCase();
+      const arg = sp < 0 ? undefined : line.slice(sp + 1);
+      switch (verb) {
+        case "USER":
+          return send("331 password required");
+        case "PASS":
+          return send(arg === "secret" ? "230 logged in" : "530 login incorrect");
+        case "FEAT":
+          return send("211-Features:\r\n MLST type*;size*;modify*;\r\n UTF8\r\n EPSV\r\n211 End");
+        case "OPTS":
+        case "TYPE":
+        case "NOOP":
+        case "PBSZ":
+        case "PROT":
+          return send("200 ok");
+        case "QUIT":
+          send("221 bye");
+          return sock.end();
+        case "EPSV": {
+          const port = await openPassive();
+          return send(`229 Entering Extended Passive Mode (|||${port}|)`);
+        }
+        case "PASV": {
+          const port = await openPassive();
+          return send(`227 Entering Passive Mode (127,0,0,1,${port >> 8},${port & 255})`);
+        }
+        case "MLSD":
+        case "RETR":
+        case "STOR":
+          if (!dataReady) return send("425 use EPSV/PASV first");
+          return transfer(verb, arg);
+        case "REST":
+          rest = Number(arg) || 0;
+          return send("350 restarting");
+        case "MLST": {
+          const p = norm(arg || cwd, cwd);
+          if (!dirs.has(p) && !files.has(p)) return send("550 no such file");
+          return send(`250-Listing ${p}\r\n ${mlsx(baseOf(p) || "/", p)}\r\n250 End`);
+        }
+        case "CWD": {
+          const p = norm(arg || "/", cwd);
+          if (!dirs.has(p)) return send("550 no such directory");
+          cwd = p;
+          return send("250 cwd ok");
+        }
+        case "MKD": {
+          const p = norm(arg, cwd);
+          if (dirs.has(p) || files.has(p)) return send("550 exists");
+          dirs.add(p);
+          return send(`257 "${p}" created`);
+        }
+        case "RMD": {
+          const p = norm(arg, cwd);
+          dirs.delete(p);
+          return send("250 removed");
+        }
+        case "DELE": {
+          const p = norm(arg, cwd);
+          if (!files.delete(p)) return send("550 no such file");
+          return send("250 deleted");
+        }
+        case "RNFR":
+          rnfr = norm(arg, cwd);
+          return send("350 ready for RNTO");
+        case "RNTO": {
+          const p = norm(arg, cwd);
+          if (rnfr && files.has(rnfr)) {
+            files.set(p, files.get(rnfr));
+            files.delete(rnfr);
+          }
+          rnfr = null;
+          return send("250 renamed");
+        }
+        default:
+          return send("502 not implemented");
+      }
+    };
+    sock.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      let i;
+      while ((i = buf.indexOf(10)) >= 0) {
+        const line = buf.subarray(0, i).toString("utf8").replace(/\r$/, "");
+        buf = buf.subarray(i + 1);
+        handle(line).catch(() => send("451 local error"));
+      }
+    });
+    sock.on("error", () => {});
+    sock.on("close", () => {
+      dataServer?.close();
+      dataServer = null;
+    });
+    send("220 mock ftp ready");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return { server, port: server.address().port };
 }
 
 /** Local mock of an OpenList server + an AutoIndex page, so preset/native drivers can be tested offline. */
@@ -99,7 +279,8 @@ async function startMockServers() {
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   base = `http://127.0.0.1:${server.address().port}`;
-  return { server, base };
+  const ftp = await startMockFtp();
+  return { server, base, ftp };
 }
 
 function check(name, cond, extra) {
@@ -509,6 +690,61 @@ async function main() {
     check("delete autoindex mount", delIndex.status === 200, delIndex.text);
   }
 
+  // FTP plugin over the Node sockets shim (cloudflare:sockets → node:net / node:tls)
+  const mkFtp = await call("POST", "/api/admin/mounts", {
+    token,
+    body: {
+      path: "/ftp",
+      driver: "ftp",
+      config: { address: `127.0.0.1:${mock.ftp.port}`, encoding: "UTF-8", username: "tester", password: "secret", tls: "off", cwdList: false, rootFolderPath: "/" },
+    },
+  });
+  check("create cf-pan ftp mount", mkFtp.status === 201 && mkFtp.data?.id, mkFtp.text);
+  const idFtp = mkFtp.data?.id;
+  if (idFtp) {
+    const tFtp = await call("POST", `/api/admin/mounts/${idFtp}/test`, { token });
+    check("ftp test ok (EPSV + MLSD)", tFtp.data?.ok === true && /根目录 2 项/.test(tFtp.data?.info || ""), tFtp.data);
+    const lFtp = await call("GET", "/api/fs/list?path=/ftp", { token });
+    check(
+      "ftp lists root entries",
+      lFtp.status === 200 && lFtp.data?.items?.some((i) => i.name === "hello.txt" && !i.isDir) && lFtp.data?.items?.some((i) => i.name === "docs" && i.isDir),
+      lFtp.text.slice(0, 300),
+    );
+    const dlFtp = await fetch(`${BASE}/d/ftp/hello.txt`, { headers: { Authorization: `Bearer ${token}` } });
+    check("ftp download works", dlFtp.status === 200 && (await dlFtp.text()) === "hello ftp world\n", dlFtp.status);
+    const dlRange = await fetch(`${BASE}/d/ftp/docs/readme.md`, { headers: { Authorization: `Bearer ${token}`, Range: "bytes=0-9" } });
+    check("ftp range download returns 206", dlRange.status === 206 && (await dlRange.text()) === "# readme\nx", dlRange.status);
+    const putFtp = await call("PUT", "/api/fs/put", {
+      token,
+      rawBody: new TextEncoder().encode("uploaded to ftp"),
+      headers: { "X-Path": encodeURIComponent("/ftp/up.txt"), "Content-Type": "text/plain" },
+    });
+    check("ftp upload works", putFtp.status === 200 && putFtp.data?.item?.size === 15, putFtp.text);
+    const mkFtpDir = await call("POST", "/api/fs/mkdir", { token, body: { path: "/ftp/newdir" } });
+    check("ftp mkdir works", mkFtpDir.status === 200, mkFtpDir.text);
+    const rmFtp = await call("POST", "/api/fs/remove", { token, body: { paths: ["/ftp/up.txt", "/ftp/newdir"] } });
+    check("ftp remove works", rmFtp.status === 200, rmFtp.text);
+    const delFtp = await call("DELETE", `/api/admin/mounts/${idFtp}`, { token });
+    check("delete ftp mount", delFtp.status === 200, delFtp.text);
+  }
+
+  // A dead FTP port must fail fast with a real error instead of hanging until the gateway returns 504
+  const mkFtpDead = await call("POST", "/api/admin/mounts", {
+    token,
+    body: { path: "/ftpdead", driver: "ftp", config: { address: "127.0.0.1:1", encoding: "UTF-8", username: "x", password: "y", tls: "off", cwdList: false, rootFolderPath: "/" } },
+  });
+  if (mkFtpDead.data?.id) {
+    const t0 = Date.now();
+    const tDead = await call("POST", `/api/admin/mounts/${mkFtpDead.data.id}/test`, { token });
+    const elapsed = Date.now() - t0;
+    check(
+      "ftp unreachable host returns an error quickly (no 504 hang)",
+      tDead.status === 200 && tDead.data?.ok === false && elapsed < 8000,
+      { elapsed, body: tDead.text.slice(0, 200) },
+    );
+    await call("DELETE", `/api/admin/mounts/${mkFtpDead.data.id}`, { token });
+  }
+
   // R2 plugin on top of EdgeOne Blob (ctx.binding → Blob-backed R2Bucket shim)
   const mkR2 = await call("POST", "/api/admin/mounts", {
     token,
@@ -641,6 +877,7 @@ async function main() {
   }
 
   mock.server.close();
+  mock.ftp.server.close();
   console.log(`\nResult: ${pass} passed, ${fail} failed\n`);
   process.exit(fail ? 1 : 0);
 }

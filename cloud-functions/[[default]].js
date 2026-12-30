@@ -20370,46 +20370,342 @@ var init_charset = __esm({
 // server/cfp/shims/sockets.js
 import net from "node:net";
 import tls from "node:tls";
-import { Readable, Writable } from "node:stream";
+function tlsSessionKey(host, port) {
+  return `${host}:${port}`;
+}
+function describeCertError(err2) {
+  const code = err2?.code || "";
+  if (code === "DEPTH_ZERO_SELF_SIGNED_CERT" || code === "SELF_SIGNED_CERT_IN_CHAIN" || code === "UNABLE_TO_VERIFY_LEAF_SIGNATURE" || code === "CERT_HAS_EXPIRED" || code === "ERR_TLS_CERT_ALTNAME_INVALID") {
+    return `${err2.message}（FTPS 证书校验失败；如服务器使用自签名证书，可设置环境变量 EO_PAN_TLS_INSECURE=1 后重新部署）`;
+  }
+  return err2?.message || String(err2);
+}
+function enhance(err2) {
+  if (!err2 || typeof err2 !== "object") return err2;
+  const hint = describeCertError(err2);
+  if (hint !== err2.message) {
+    try {
+      err2.message = hint;
+    } catch {
+    }
+  }
+  return err2;
+}
 function connect(address, options = {}) {
   const hostname = typeof address === "string" ? address : address?.hostname;
   const port = Number(typeof address === "string" ? options.port : address?.port);
   if (!hostname || !Number.isFinite(port)) {
     throw new TypeError("connect(address): hostname and port are required");
   }
-  const secure = options.secureTransport === "on";
-  if (options.secureTransport === "starttls") {
-    throw new Error("starttls is not supported by the Node sockets shim");
-  }
-  const socket = secure ? tls.connect({ host: hostname, port, servername: net.isIP(hostname) ? void 0 : hostname }) : net.connect({ host: hostname, port, allowHalfOpen: !!options.allowHalfOpen });
-  socket.setNoDelay?.(true);
-  let resolveClosed;
-  const closed = new Promise((resolve2) => resolveClosed = resolve2);
-  socket.once("close", () => resolveClosed());
-  socket.once("error", () => {
-    try {
-      socket.destroy();
-    } catch {
-    }
-    resolveClosed();
-  });
-  const readable = Readable.toWeb(socket);
-  const writable = Writable.toWeb(socket);
-  return {
-    readable,
-    writable,
-    closed,
-    async close() {
-      try {
-        socket.destroy();
-      } catch {
-      }
-      await closed;
-    }
-  };
+  return new ShimSocket(hostname, port, options);
 }
+var CONNECT_TIMEOUT, IDLE_TIMEOUT, INSECURE_DEFAULT, tlsSessions, Channel, ShimSocket;
 var init_sockets = __esm({
   "server/cfp/shims/sockets.js"() {
+    CONNECT_TIMEOUT = Number(process.env.EO_PAN_SOCKET_CONNECT_TIMEOUT_MS) || 1e4;
+    IDLE_TIMEOUT = Number(process.env.EO_PAN_SOCKET_IDLE_TIMEOUT_MS) || 2e4;
+    INSECURE_DEFAULT = process.env.EO_PAN_TLS_INSECURE === "1";
+    tlsSessions = /* @__PURE__ */ new Map();
+    Channel = class {
+      constructor() {
+        this.socket = null;
+        this.error = null;
+        this._readDone = false;
+        this._paused = false;
+        this._ctrl = null;
+        this.readable = new ReadableStream({
+          start: (c) => {
+            this._ctrl = c;
+          },
+          pull: () => {
+            if (this._paused) {
+              this._paused = false;
+              try {
+                this.socket?.resume();
+              } catch {
+              }
+            }
+          },
+          cancel: () => {
+            try {
+              this.socket?.destroy();
+            } catch {
+            }
+          }
+        });
+        this.writable = new WritableStream({
+          write: (chunk) => this.write(chunk),
+          close: () => this.end(),
+          abort: () => {
+            try {
+              this.socket?.destroy();
+            } catch {
+            }
+          }
+        });
+      }
+      attach(sock, hooks) {
+        this.socket = sock;
+        this.error = null;
+        this._onData = (chunk) => {
+          if (this._readDone) return;
+          try {
+            this._ctrl.enqueue(new Uint8Array(chunk));
+          } catch {
+          }
+          if (this._ctrl.desiredSize !== null && this._ctrl.desiredSize <= 0) {
+            this._paused = true;
+            try {
+              sock.pause();
+            } catch {
+            }
+          }
+        };
+        this._onEnd = () => this.closeReadable();
+        this._onClose = () => {
+          this.closeReadable();
+          hooks.onClose?.();
+        };
+        this._onError = (err2) => {
+          const e = this._transform ? this._transform(err2) : err2;
+          this.fail(e);
+          hooks.onError?.(e);
+        };
+        sock.on("data", this._onData);
+        sock.on("end", this._onEnd);
+        sock.on("close", this._onClose);
+        sock.on("error", this._onError);
+      }
+      /** Detach listeners and pause the socket (used before upgrading it to TLS). */
+      detach() {
+        const s = this.socket;
+        if (!s) return null;
+        s.removeListener("data", this._onData);
+        s.removeListener("end", this._onEnd);
+        s.removeListener("close", this._onClose);
+        s.removeListener("error", this._onError);
+        this.socket = null;
+        this.closeReadable();
+        try {
+          s.setTimeout?.(0);
+          s.pause();
+        } catch {
+        }
+        return s;
+      }
+      write(chunk) {
+        const sock = this.socket;
+        if (!sock || sock.destroyed) {
+          return Promise.reject(this.error || new Error("socket is closed"));
+        }
+        return new Promise((resolve2, reject) => {
+          try {
+            sock.write(chunk, (err2) => {
+              if (!err2) return resolve2();
+              if (this.error) return reject(this.error);
+              setTimeout(() => reject(this.error || err2), 20);
+            });
+          } catch (err2) {
+            reject(this.error || err2);
+          }
+        });
+      }
+      end() {
+        const sock = this.socket;
+        if (!sock || sock.destroyed) return;
+        try {
+          sock.end();
+        } catch {
+        }
+      }
+      closeReadable() {
+        if (this._readDone) return;
+        this._readDone = true;
+        try {
+          this._ctrl.close();
+        } catch {
+        }
+      }
+      fail(err2) {
+        if (!this.error) this.error = err2;
+        if (this._readDone) return;
+        this._readDone = true;
+        try {
+          this._ctrl.error(err2);
+        } catch {
+        }
+      }
+    };
+    ShimSocket = class {
+      constructor(hostname, port, options = {}) {
+        this.hostname = hostname;
+        this.port = port;
+        this.allowHalfOpen = !!options.allowHalfOpen;
+        this.connectTimeout = Number(options.connectTimeoutMs) || CONNECT_TIMEOUT;
+        this.idleTimeout = Number(options.idleTimeoutMs) || IDLE_TIMEOUT;
+        this.tlsOptions = options.tlsOptions || {};
+        this.channel = new Channel();
+        this.closed = new Promise((resolve2) => {
+          this._resolveClosed = resolve2;
+        });
+        this._closed = false;
+        this._resetOpened();
+        if (options.secureTransport === "on") this._dialTls(null);
+        else this._dialPlain();
+      }
+      get readable() {
+        return this.channel.readable;
+      }
+      get writable() {
+        return this.channel.writable;
+      }
+      get opened() {
+        return this._opened;
+      }
+      _resetOpened() {
+        this._openedSettled = false;
+        this._opened = new Promise((resolve2, reject) => {
+          this._resolveOpened = resolve2;
+          this._rejectOpened = reject;
+        });
+        this._opened.catch(() => {
+        });
+      }
+      _settleOpened(err2) {
+        if (this._openedSettled) return;
+        this._openedSettled = true;
+        if (err2) this._rejectOpened(err2);
+        else this._resolveOpened();
+      }
+      _settleClosed() {
+        if (this._closed) return;
+        this._closed = true;
+        this._resolveClosed();
+      }
+      _dialPlain() {
+        let sock;
+        try {
+          sock = net.connect({ host: this.hostname, port: this.port, allowHalfOpen: this.allowHalfOpen });
+        } catch (err2) {
+          this._settleOpened(err2);
+          this._settleClosed();
+          this.channel.fail(err2);
+          return;
+        }
+        this._wire(sock, false);
+      }
+      _dialTls(existingRaw) {
+        const host = this.hostname;
+        const servername = net.isIP(host) ? void 0 : host;
+        const extra = { ...this.tlsOptions };
+        const rejectUnauthorized = extra.rejectUnauthorized !== void 0 ? !!extra.rejectUnauthorized : !INSECURE_DEFAULT;
+        delete extra.rejectUnauthorized;
+        const opts2 = { servername, rejectUnauthorized, ...extra };
+        if (existingRaw) {
+          opts2.socket = existingRaw;
+        } else {
+          opts2.host = host;
+          opts2.port = this.port;
+          if (this.allowHalfOpen) {
+            const session = tlsSessions.get(tlsSessionKey(host, this.port));
+            if (session) opts2.session = session;
+          }
+        }
+        let sock;
+        try {
+          sock = tls.connect(opts2);
+        } catch (err2) {
+          this._settleOpened(err2);
+          this._settleClosed();
+          this.channel.fail(err2);
+          return;
+        }
+        this._wire(sock, true);
+      }
+      _wire(sock, secure) {
+        const openedEvent = secure ? "secureConnect" : "connect";
+        this.channel._transform = enhance;
+        const timer = setTimeout(() => {
+          if (this._openedSettled) return;
+          const err2 = new Error(`连接 ${this.hostname}:${this.port} 超时（${this.connectTimeout} ms），请检查地址、端口、防火墙或 TLS 模式`);
+          err2.code = "ETIMEDOUT";
+          try {
+            sock.destroy(err2);
+          } catch {
+          }
+          this._settleOpened(err2);
+        }, this.connectTimeout);
+        if (timer.unref) timer.unref();
+        sock.once(openedEvent, () => {
+          clearTimeout(timer);
+          if (this._openedSettled) return;
+          if (secure && !this.allowHalfOpen) {
+            try {
+              const session = sock.getSession?.();
+              if (session) tlsSessions.set(tlsSessionKey(this.hostname, this.port), session);
+            } catch {
+            }
+          }
+          this._settleOpened();
+        });
+        if (secure) {
+          sock.on("session", (session) => {
+            if (!this.allowHalfOpen && session) tlsSessions.set(tlsSessionKey(this.hostname, this.port), session);
+          });
+        }
+        if (this.idleTimeout > 0) {
+          sock.setTimeout(this.idleTimeout, () => {
+            const err2 = new Error(`FTP 连接空闲超时（${this.idleTimeout} ms 无响应），已断开 ${this.hostname}:${this.port}`);
+            err2.code = "ETIMEDOUT";
+            try {
+              sock.destroy(err2);
+            } catch {
+            }
+          });
+        }
+        this.channel.attach(sock, {
+          onError: (err2) => {
+            clearTimeout(timer);
+            if (!this._openedSettled) this._settleOpened(err2);
+          },
+          onClose: () => {
+            clearTimeout(timer);
+            if (!this._openedSettled) {
+              const err2 = new Error(`与 ${this.hostname}:${this.port} 的连接已关闭`);
+              this._settleOpened(err2);
+            }
+            this._settleClosed();
+          }
+        });
+      }
+      /** Upgrade a plain control connection to TLS (explicit FTPS, after a 234 reply to AUTH TLS). */
+      startTls(tlsOptions = {}) {
+        const raw2 = this.channel.detach();
+        if (!raw2) throw new Error("startTls(): socket is not connected");
+        this.channel = new Channel();
+        this._resetOpened();
+        const extra = { ...tlsOptions };
+        const expected = extra.expectedServerHostname;
+        delete extra.expectedServerHostname;
+        if (expected && !net.isIP(expected) && !extra.servername) extra.servername = expected;
+        this.tlsOptions = { ...this.tlsOptions, ...extra };
+        this._dialTls(raw2);
+        return this;
+      }
+      async close() {
+        const sock = this.channel.socket;
+        if (!sock || sock.destroyed) {
+          this._settleClosed();
+          return this.closed;
+        }
+        try {
+          sock.destroy();
+        } catch {
+        }
+        this._settleClosed();
+        return this.closed;
+      }
+    };
   }
 });
 
@@ -65940,12 +66236,21 @@ async function copyRel(inst, rel, dstRel) {
   invalidate(inst, dst, true);
   invalidate(inst, dirname(dst));
 }
+function withTimeout(promise, ms2, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new ApiError("TIMEOUT", message, 504)), ms2);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 async function testRel(inst, mount, env) {
   dropCfpInstance(mount.id);
-  const fresh = await getInstance(mount, env);
+  const timeoutMsg = `连接超时（${TEST_TIMEOUT / 1e3} 秒无响应）：请检查地址与端口是否正确、TLS 模式是否与服务器一致、账号密码是否可登录，以及服务器防火墙是否放行被动模式（EPSV/PASV）数据端口`;
+  const fresh = await withTimeout(getInstance(mount, env), TEST_TIMEOUT, timeoutMsg);
   try {
     const root = await rootObj(fresh);
-    const items = await fresh.driver.list(root);
+    const items = await withTimeout(fresh.driver.list(root), TEST_TIMEOUT, timeoutMsg);
     return { ok: true, info: `${fresh.manifest.displayName} 连接成功（根目录 ${items.length} 项）` };
   } catch (err2) {
     throw toApiError(err2);
@@ -65977,7 +66282,7 @@ function createCfpDriver(mount, env) {
     test: wrap2((inst) => testRel(inst, mount, env || {}))
   };
 }
-var REGISTRY, CFP_DRIVER_NAMES, CAP_KEYS, instances, memState, SYSTEM_USER, vfsPromise, LIST_TTL;
+var REGISTRY, CFP_DRIVER_NAMES, CAP_KEYS, instances, memState, SYSTEM_USER, vfsPromise, LIST_TTL, TEST_TIMEOUT;
 var init_host = __esm({
   "server/cfp/host.js"() {
     init_runtime();
@@ -66004,6 +66309,7 @@ var init_host = __esm({
     SYSTEM_USER = { id: "__cfp__", username: "__cfp__", role: "admin", basePath: "/", perms: { write: true, delete: true } };
     vfsPromise = null;
     LIST_TTL = 15e3;
+    TEST_TIMEOUT = 25e3;
   }
 });
 

@@ -680,12 +680,24 @@ async function copyRel(inst, rel, dstRel) {
   invalidate(inst, dirname(dst));
 }
 
+const TEST_TIMEOUT = 25_000;
+
+function withTimeout(promise, ms, message) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new ApiError("TIMEOUT", message, 504)), ms);
+    timer.unref?.();
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function testRel(inst, mount, env) {
   dropCfpInstance(mount.id);
-  const fresh = await getInstance(mount, env);
+  const timeoutMsg = `连接超时（${TEST_TIMEOUT / 1000} 秒无响应）：请检查地址与端口是否正确、TLS 模式是否与服务器一致、账号密码是否可登录，以及服务器防火墙是否放行被动模式（EPSV/PASV）数据端口`;
+  const fresh = await withTimeout(getInstance(mount, env), TEST_TIMEOUT, timeoutMsg);
   try {
     const root = await rootObj(fresh);
-    const items = await fresh.driver.list(root);
+    const items = await withTimeout(fresh.driver.list(root), TEST_TIMEOUT, timeoutMsg);
     return { ok: true, info: `${fresh.manifest.displayName} 连接成功（根目录 ${items.length} 项）` };
   } catch (err) {
     throw toApiError(err);
