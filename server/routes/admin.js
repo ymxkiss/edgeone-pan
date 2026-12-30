@@ -10,7 +10,7 @@ import {
   saveSettings,
 } from "../lib/meta.js";
 import { normalizePath, parentPath } from "../lib/paths.js";
-import { createDriver, defaultConfigFor, getManifest, publicManifests } from "../drivers/index.js";
+import { createDriver, defaultConfigFor, dropCfpInstance, getManifest, publicManifests } from "../drivers/index.js";
 import { invalidateDavCache, publicUser, requireAdmin } from "../auth.js";
 
 const USERNAME_RE = /^[a-zA-Z0-9_.-]{2,32}$/;
@@ -175,6 +175,7 @@ export function registerAdminRoutes(app) {
       mounts.splice(idx, 1);
       return true;
     });
+    dropCfpInstance(id);
     return ok({});
   });
 
