@@ -32,6 +32,15 @@ export function canDelete(user) {
   return user?.role === "admin" || !!user?.perms?.delete;
 }
 
+const CAP_LABELS = { mkdir: "新建文件夹", upload: "上传", remove: "删除", rename: "重命名", move: "移动", copy: "复制" };
+
+function assertCapability(mount, cap) {
+  const caps = driverCapabilities(mount.driver);
+  if (caps[cap] === false) {
+    throw new ApiError("READ_ONLY", `当前挂载为只读存储，不支持${CAP_LABELS[cap] || "此操作"}`, 403);
+  }
+}
+
 /* --------------------------------- mounts ---------------------------------- */
 
 export async function enabledMounts(env) {
@@ -196,11 +205,13 @@ async function resolveForWrite(env, user, userPath) {
 
 export async function mkdirPath(env, user, userPath) {
   const t = await resolveForWrite(env, user, userPath);
+  assertCapability(t.mount, "mkdir");
   await t.driver.mkdir(t.rel);
 }
 
 export async function putFile(env, user, userPath, body, mime) {
   const t = await resolveForWrite(env, user, userPath);
+  assertCapability(t.mount, "upload");
   const meta = await t.driver.put(t.rel, body, { mime: mime || guessMime(t.rel) });
   return {
     name: baseName(userPath),
@@ -215,6 +226,7 @@ export async function putFile(env, user, userPath, body, mime) {
 export async function removePaths(env, user, paths) {
   for (const p of paths || []) {
     const t = await resolveForWrite(env, user, p);
+    assertCapability(t.mount, "remove");
     const st = await t.driver.stat(t.rel);
     if (!st) throw errors.notFound(`「${baseName(p)}」不存在`);
     await t.driver.remove(t.rel, { isDir: !!st.isDir });
@@ -225,6 +237,7 @@ export async function renamePath(env, user, userPath, newName) {
   const nameError = validateName(newName);
   if (nameError) throw errors.badRequest(nameError);
   const t = await resolveForWrite(env, user, userPath);
+  assertCapability(t.mount, "rename");
   if (baseName(userPath) === newName) return;
   const st = await t.driver.stat(t.rel);
   if (!st) throw errors.notFound();
@@ -262,6 +275,8 @@ async function copyTree(src, srcRel, dst, dstRel, isDir) {
 export async function moveTo(env, user, srcPath, dstPath) {
   const src = await resolveForWrite(env, user, srcPath);
   const dst = await resolveForWrite(env, user, dstPath);
+  assertCapability(src.mount, "move");
+  assertCapability(dst.mount, "upload");
   if (src.real === dst.real) return;
   if (isUnder(src.real, dst.real)) throw new ApiError("INVALID_TARGET", "不能移动到自身或其子目录中", 400);
   const st = await src.driver.stat(src.rel);
@@ -277,6 +292,8 @@ export async function moveTo(env, user, srcPath, dstPath) {
 export async function copyTo(env, user, srcPath, dstPath) {
   const src = await resolveForWrite(env, user, srcPath);
   const dst = await resolveForWrite(env, user, dstPath);
+  assertCapability(src.mount, "copy");
+  assertCapability(dst.mount, "upload");
   if (src.real === dst.real) throw new ApiError("INVALID_TARGET", "源路径和目标路径相同", 400);
   if (isUnder(src.real, dst.real)) throw new ApiError("INVALID_TARGET", "不能复制到自身或其子目录中", 400);
   const st = await src.driver.stat(src.rel);
@@ -328,6 +345,7 @@ export async function openFile(env, user, userPath, { range, method } = {}) {
 
 export async function createUploadUrl(env, user, userPath, { mime } = {}) {
   const t = await resolveForWrite(env, user, userPath);
+  assertCapability(t.mount, "upload");
   if (typeof t.driver.createUploadUrl !== "function") return null;
   const res = await t.driver.createUploadUrl(t.rel, { mime: mime || guessMime(t.rel) });
   return { ...res, path: normalizePath(userPath) };
