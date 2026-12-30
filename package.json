@@ -12,11 +12,17 @@
     "bundle:server": "node scripts/bundle-server.mjs",
     "start:local": "node scripts/dev.mjs --api-only --no-build",
     "test:e2e": "node scripts/e2e.mjs",
-    "test:ui": "node scripts/ui-check.mjs"
+    "test:ui": "node scripts/ui-check.mjs",
+    "sync:cfp": "node scripts/sync-cfp.mjs"
   },
   "dependencies": {
     "@edgeone/pages-blob": "latest",
-    "hono": "^4.6.14"
+    "hono": "^4.6.14",
+    "openpgp": "^6.2.2",
+    "bcryptjs": "^3.0.2",
+    "tweetnacl": "^1.0.3",
+    "scrypt-js": "^3.0.1",
+    "aws4fetch": "^1.0.20"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.0",
