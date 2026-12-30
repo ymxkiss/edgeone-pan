@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { DriverIcon } from "@/components/DriverIcon";
 import { buttonClass, Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Field, Input, Select } from "@/components/ui/input";
+import { Field, Input, Select, Textarea } from "@/components/ui/input";
 import { PageHeader, Spinner, Switch } from "@/components/ui/misc";
 import { api, errorMessage } from "@/lib/api";
 import { t } from "@/lib/i18n";
@@ -331,7 +331,7 @@ export function MountFormPage() {
             </CardHeader>
             <CardContent className="grid gap-4">
               {(manifest.config || []).map((f) => {
-                const value = config[f.key];
+                const value = config[f.key] ?? f.default ?? "";
                 if (f.type === "boolean") {
                   return (
                     <div key={f.key} className="flex items-start justify-between gap-4 rounded-lg border p-3">
@@ -339,14 +339,31 @@ export function MountFormPage() {
                         <span className="text-sm font-medium">{f.label}</span>
                         {f.help && <span className="text-xs text-muted-foreground">{f.help}</span>}
                       </div>
-                      <Switch checked={!!value} onCheckedChange={(v) => setField(f.key, v)} />
+                      <Switch checked={!!config[f.key]} onCheckedChange={(v) => setField(f.key, v)} />
                     </div>
                   );
                 }
+                if (f.type === "text") {
+                  return (
+                    <Field key={f.key} label={f.label} htmlFor={`cfg-${f.key}`} required={f.required} help={f.help}>
+                      <Textarea
+                        id={`cfg-${f.key}`}
+                        rows={f.secret ? 3 : 4}
+                        value={value}
+                        placeholder={f.placeholder || (f.secret && isEdit ? "******" : "")}
+                        autoComplete="off"
+                        spellCheck={false}
+                        onChange={(e) => setField(f.key, e.target.value)}
+                        className={cn("font-mono text-xs", f.secret && "break-all")}
+                      />
+                    </Field>
+                  );
+                }
+                const inputType = f.type === "password" ? "password" : f.type === "number" ? "number" : f.type === "url" ? "url" : "text";
                 return (
                   <Field key={f.key} label={f.label} htmlFor={`cfg-${f.key}`} required={f.required} help={f.help}>
                     {f.type === "select" ? (
-                      <Select id={`cfg-${f.key}`} value={value ?? ""} onChange={(e) => setField(f.key, e.target.value)}>
+                      <Select id={`cfg-${f.key}`} value={String(value)} onChange={(e) => setField(f.key, e.target.value)}>
                         {(f.options || []).map((o) => (
                           <option key={o.value} value={o.value}>
                             {o.label}
@@ -356,12 +373,16 @@ export function MountFormPage() {
                     ) : (
                       <Input
                         id={`cfg-${f.key}`}
-                        type={f.type === "password" ? "password" : f.type === "number" ? "number" : "text"}
-                        value={value ?? ""}
+                        type={inputType}
+                        value={value}
                         placeholder={f.placeholder || (f.secret && isEdit ? "******" : "")}
                         autoComplete={f.type === "password" ? "new-password" : "off"}
                         onChange={(e) => setField(f.key, e.target.value)}
-                        className={f.key === "endpoint" || f.key === "url" || f.key === "path" ? "font-mono text-xs" : undefined}
+                        className={
+                          f.type === "url" || f.secret || f.key === "endpoint" || f.key === "url" || f.key === "path" || f.key === "rootPath"
+                            ? "font-mono text-xs"
+                            : undefined
+                        }
                       />
                     )}
                   </Field>
