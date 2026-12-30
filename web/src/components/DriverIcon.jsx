@@ -1,4 +1,4 @@
-import { Cloud, Database, FolderTree, Globe } from "lucide-react";
+import { Cloud, Database, FolderTree, GitBranch, Globe, Package } from "lucide-react";
 import { cn } from "@/lib/utils";
 
 const STYLES = {
@@ -6,10 +6,16 @@ const STYLES = {
   webdav: { icon: Globe, cls: "bg-sky-500 text-white" },
   s3: { icon: Database, cls: "bg-violet-500 text-white" },
   openlist: { icon: FolderTree, cls: "bg-emerald-500 text-white" },
+  github: { icon: GitBranch, cls: "bg-slate-800 text-white" },
+  "github-releases": { icon: Package, cls: "bg-slate-700 text-white" },
+  autoindex: { icon: Globe, cls: "bg-teal-600 text-white" },
+  koofr: { icon: Globe, cls: "bg-blue-600 text-white" },
 };
 
+const FALLBACK = { icon: FolderTree, cls: "bg-emerald-500 text-white" };
+
 export function DriverIcon({ name, className, size = "md" }) {
-  const style = STYLES[name] || STYLES.blob;
+  const style = STYLES[name] || FALLBACK;
   const Icon = style.icon;
   return (
     <div
