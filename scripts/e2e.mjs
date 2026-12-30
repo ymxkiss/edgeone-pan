@@ -50,13 +50,22 @@ async function startMockServers() {
       const body = JSON.parse((await readReqBody(req)).toString("utf8") || "{}");
       if (files.has(body.path)) {
         const raw = `${base}/openlist/raw${body.path}`;
-        return send(200, { code: 200, data: { raw_url: raw, url: raw } });
+        const name = body.path.slice(body.path.lastIndexOf("/") + 1);
+        return send(200, { code: 200, data: { name, size: Buffer.byteLength(files.get(body.path)), is_dir: false, modified: "2026-01-01T00:00:00Z", raw_url: raw, url: raw } });
       }
       return send(200, { code: 500, message: "object not found" });
     }
-    if (url.pathname === "/openlist/api/fs/mkdir") {
-      await readReqBody(req);
+    if (url.pathname === "/openlist/api/fs/mkdir" || url.pathname === "/openlist/api/fs/remove" || url.pathname === "/openlist/api/fs/rename" || url.pathname === "/openlist/api/fs/move" || url.pathname === "/openlist/api/fs/copy") {
+      const body = JSON.parse((await readReqBody(req)).toString("utf8") || "{}");
+      if (url.pathname.endsWith("/mkdir") && body.path) files.set(`${body.path}/.keep`, "");
       return send(200, { code: 200, data: null });
+    }
+    if (url.pathname.startsWith("/openlist/d/")) {
+      const key = decodeURIComponent(url.pathname.slice("/openlist/d".length));
+      if (!files.has(key)) return send(404, "not found", { "Content-Type": "text/plain" });
+      const buf = Buffer.from(files.get(key));
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8", "Content-Length": String(buf.length) });
+      return res.end(buf);
     }
     if (url.pathname === "/openlist/api/fs/put" && req.method === "PUT") {
       const filePath = decodeURIComponent(req.headers["file-path"] || "");
@@ -288,17 +297,41 @@ async function main() {
 
   /* ---------------------------- admin: mounts ---------------------------- */
   const drivers = await call("GET", "/api/admin/drivers", { token });
-  check("admin drivers lists 83 drivers", drivers.status === 200 && drivers.data.length === 83, drivers.data?.length);
+  check("admin drivers lists 84 drivers (EdgeOne Blob + 83 cf-pan plugins)", drivers.status === 200 && drivers.data.length === 84, drivers.data?.length);
   const d115 = drivers.data?.find((d) => d.name === "115");
   check(
-    "driver catalog has 115 preset with OpenList badge",
-    !!d115 && d115.displayName === "115网盘" && d115.badge === "115 Cloud" && d115.mode === "openlist" && d115.config.some((f) => f.key === "url" && f.required),
-    d115 && { name: d115.name, displayName: d115.displayName, badge: d115.badge, mode: d115.mode },
+    "cf-pan 115 plugin manifest exposed with OpenList badge",
+    !!d115 &&
+      d115.displayName === "115网盘" &&
+      d115.badge === "115 Cloud" &&
+      d115.mode === "native" &&
+      d115.config.some((f) => f.key === "cookie" && f.secret && f.type === "text"),
+    d115 && { name: d115.name, displayName: d115.displayName, badge: d115.badge, mode: d115.mode, keys: d115.config.map((f) => f.key) },
+  );
+  const d115Share = drivers.data?.find((d) => d.name === "115-share");
+  check(
+    "read-only cf-pan plugin reports read-only capabilities",
+    !!d115Share && d115Share.capabilities.upload === false && d115Share.capabilities.mkdir === false && d115Share.capabilities.range === true,
+    d115Share?.capabilities,
+  );
+  const cfpExpected = [
+    "115", "115-open", "115-share", "123", "123-open", "123-share", "139", "189", "189pc", "aliyundrive", "aliyundrive-open",
+    "aliyundrive-share", "quark-uc", "quark-open", "baidu-netdisk", "onedrive", "google-drive", "dropbox", "mega", "s3",
+    "webdav", "ftp", "r2", "koofr", "openlist", "github", "github-releases", "autoindex", "url-tree", "crypt", "proton-drive",
+    "strm", "chunk", "alias", "blob",
+  ];
+  const missingDrivers = cfpExpected.filter((n) => !drivers.data?.some((d) => d.name === n));
+  check("driver catalog includes cf-pan native plugins", missingDrivers.length === 0, missingDrivers);
+  const fieldTypes = new Set(drivers.data?.flatMap((d) => (d.config || []).map((f) => f.type)));
+  check(
+    "manifest config field types cover string/password/number/boolean/select/text/url",
+    ["string", "password", "number", "boolean", "select", "text", "url"].every((t) => fieldTypes.has(t)),
+    [...fieldTypes],
   );
   check(
-    "driver catalog includes native github/autoindex/koofr",
-    ["github", "github-releases", "autoindex", "koofr", "webdav", "s3", "openlist", "blob"].every((n) => drivers.data?.some((d) => d.name === n)),
-    drivers.data?.map((d) => d.name).filter((n) => ["github", "autoindex", "koofr"].includes(n)),
+    "driver names are unique",
+    new Set(drivers.data?.map((d) => d.name)).size === drivers.data?.length,
+    drivers.data?.length,
   );
 
   const mounts0 = await call("GET", "/api/admin/mounts", { token });
@@ -310,7 +343,7 @@ async function main() {
     body: {
       path: "/remote",
       driver: "webdav",
-      config: { url: `${BASE}/dav/`, username: "admin", password: "admin123", basePath: "/" },
+      config: { url: `${BASE}/dav/`, username: "admin", password: "admin123", rootPath: "/" },
       remark: "self webdav",
     },
   });
@@ -342,7 +375,7 @@ async function main() {
     // edit mount keeping masked secret
     const edit = await call("PUT", `/api/admin/mounts/${webdavId}`, {
       token,
-      body: { path: "/remote", driver: "webdav", config: { url: `${BASE}/dav/`, username: "admin", password: "******", basePath: "/" }, remark: "self webdav edited" },
+      body: { path: "/remote", driver: "webdav", config: { url: `${BASE}/dav/`, username: "admin", password: "******", rootPath: "/" }, remark: "self webdav edited" },
     });
     check("edit mount keeps masked password", edit.status === 200 && edit.data.remark === "self webdav edited", edit.text);
     const testAgain = await call("POST", `/api/admin/mounts/${webdavId}/test`, { token });
@@ -375,82 +408,86 @@ async function main() {
   const dup = await call("POST", "/api/admin/mounts", { token, body: { path: "/", driver: "blob", config: {} } });
   check("duplicate mount path rejected", dup.status === 409, dup.text);
 
-  /* --------------------- presets & new native drivers --------------------- */
-  // OpenList bridge preset: 115网盘 → local mock OpenList server
-  const mk115 = await call("POST", "/api/admin/mounts", {
+  /* ------------------ cf-pan native driver plugins (offline) ------------------ */
+
+  // OpenList bridge plugin → local mock OpenList server
+  const mkOpenlist = await call("POST", "/api/admin/mounts", {
     token,
     body: {
       path: "/pan115",
-      driver: "115",
-      config: { url: `${mock.base}/openlist`, username: "admin", password: "ol-password", basePath: "/115" },
-      remark: "115 preset",
+      driver: "openlist",
+      config: { url: `${mock.base}/openlist`, username: "admin", password: "ol-password", rootPath: "/115" },
+      remark: "cf-pan openlist plugin",
     },
   });
-  check("create 115 preset mount", mk115.status === 201 && mk115.data?.id, mk115.text);
-  check("115 preset masks OpenList password", mk115.data?.config?.password === "******", mk115.data?.config);
-  const id115 = mk115.data?.id;
-  if (id115) {
-    const t115 = await call("POST", `/api/admin/mounts/${id115}/test`, { token });
-    check("115 preset test ok via OpenList", t115.data?.ok === true && /115网盘/.test(t115.data?.info || ""), t115.data);
-    const l115 = await call("GET", "/api/fs/list?path=/pan115", { token });
+  check("create cf-pan openlist mount", mkOpenlist.status === 201 && mkOpenlist.data?.id, mkOpenlist.text);
+  check("openlist mount masks password", mkOpenlist.data?.config?.password === "******", mkOpenlist.data?.config);
+  const idOpenlist = mkOpenlist.data?.id;
+  if (idOpenlist) {
+    const tOpenlist = await call("POST", `/api/admin/mounts/${idOpenlist}/test`, { token });
+    check("openlist plugin test lists root", tOpenlist.data?.ok === true && /OpenList/.test(tOpenlist.data?.info || ""), tOpenlist.data);
+    const lOpenlist = await call("GET", "/api/fs/list?path=/pan115", { token });
     check(
-      "115 preset lists OpenList content",
-      l115.status === 200 && l115.data?.items?.some((i) => i.name === "电影" && i.isDir) && l115.data?.items?.some((i) => i.name === "readme.txt"),
-      l115.text.slice(0, 300),
+      "openlist plugin lists remote content",
+      lOpenlist.status === 200 && lOpenlist.data?.items?.some((i) => i.name === "电影" && i.isDir) && lOpenlist.data?.items?.some((i) => i.name === "readme.txt"),
+      lOpenlist.text.slice(0, 300),
     );
-    const readme = l115.data?.items?.find((i) => i.name === "readme.txt");
+    const readme = lOpenlist.data?.items?.find((i) => i.name === "readme.txt");
     const dl = readme ? await fetch(`${BASE}${readme.url}`) : { status: 0, text: async () => "" };
     const dlText = await dl.text();
-    check("115 preset download proxies OpenList link", dl.status === 200 && dlText === "hello openlist", `${dl.status} ${dlText}`);
-    const put115 = await call("PUT", "/api/fs/put", {
+    check("openlist plugin download follows /d link", dl.status === 200 && dlText === "hello openlist", `${dl.status} ${dlText}`);
+    const putOl = await call("PUT", "/api/fs/put", {
       token,
-      rawBody: new TextEncoder().encode("uploaded via preset"),
+      rawBody: new TextEncoder().encode("uploaded via openlist plugin"),
       headers: { "X-Path": encodeURIComponent("/pan115/new.txt"), "Content-Type": "text/plain" },
     });
-    check("115 preset upload through OpenList", put115.status === 200, put115.text);
-    const l115b = await call("GET", "/api/fs/list?path=/pan115", { token });
-    check("115 preset sees uploaded file", l115b.data?.items?.some((i) => i.name === "new.txt"), l115b.text.slice(0, 300));
-    const del115 = await call("DELETE", `/api/admin/mounts/${id115}`, { token });
-    check("delete 115 preset mount", del115.status === 200, del115.text);
+    check("openlist plugin upload", putOl.status === 200, putOl.text);
+    const lOpenlistB = await call("GET", "/api/fs/list?path=/pan115", { token });
+    check("openlist plugin sees uploaded file", lOpenlistB.data?.items?.some((i) => i.name === "new.txt"), lOpenlistB.text.slice(0, 300));
+    const mkdirOl = await call("POST", "/api/fs/mkdir", { token, body: { path: "/pan115/新目录" } });
+    check("openlist plugin mkdir", mkdirOl.status === 200, mkdirOl.text);
+    const delOpenlist = await call("DELETE", `/api/admin/mounts/${idOpenlist}`, { token });
+    check("delete openlist mount", delOpenlist.status === 200, delOpenlist.text);
   }
 
-  // Read-only preset (115分享) enforces read-only capabilities
-  const mkShare = await call("POST", "/api/admin/mounts", {
+  // Read-only UrlTree plugin: virtual tree of direct links
+  const treeText = `docs:\n  readme.txt:15:${mock.base}/openlist/raw/115/readme.txt`;
+  const mkTree = await call("POST", "/api/admin/mounts", {
     token,
-    body: {
-      path: "/share115",
-      driver: "115-share",
-      config: { url: `${mock.base}/openlist`, username: "admin", password: "ol-password", basePath: "/115" },
-    },
+    body: { path: "/tree", driver: "url-tree", config: { tree: treeText } },
   });
-  check("create read-only 115-share mount", mkShare.status === 201, mkShare.text);
-  const idShare = mkShare.data?.id;
-  if (idShare) {
-    const lShare = await call("GET", "/api/fs/list?path=/share115", { token });
-    check("read-only preset lists content", lShare.status === 200 && lShare.data?.items?.length > 0, lShare.text.slice(0, 200));
-    check(
-      "read-only preset capabilities disable writes",
-      lShare.data?.capabilities?.upload === false && lShare.data?.capabilities?.mkdir === false,
-      lShare.data?.capabilities,
-    );
-    const mkdirShare = await call("POST", "/api/fs/mkdir", { token, body: { path: "/share115/newdir" } });
-    check("read-only preset rejects mkdir", mkdirShare.status === 403 && mkdirShare.json?.error?.code === "READ_ONLY", mkdirShare.text);
-    const putShare = await call("PUT", "/api/fs/put", {
+  check("create cf-pan url-tree mount", mkTree.status === 201 && mkTree.data?.id, mkTree.text);
+  const idTree = mkTree.data?.id;
+  if (idTree) {
+    const tTree = await call("POST", `/api/admin/mounts/${idTree}/test`, { token });
+    check("url-tree test lists root", tTree.data?.ok === true && /URL Tree/.test(tTree.data?.info || ""), tTree.data);
+    const lTree = await call("GET", "/api/fs/list?path=/tree", { token });
+    check("url-tree lists virtual folder", lTree.status === 200 && lTree.data?.items?.some((i) => i.name === "docs" && i.isDir), lTree.text.slice(0, 300));
+    check("url-tree capabilities are read-only", lTree.data?.capabilities?.upload === false && lTree.data?.capabilities?.mkdir === false, lTree.data?.capabilities);
+    const lDocs = await call("GET", "/api/fs/list?path=/tree/docs", { token });
+    const readme = lDocs.data?.items?.find((i) => i.name === "readme.txt");
+    check("url-tree lists file with size", readme?.size === 15 && readme?.isDir === false, lDocs.text.slice(0, 300));
+    const dlTree = readme ? await fetch(`${BASE}${readme.url}`, { redirect: "manual" }) : { status: 0, headers: new Headers() };
+    const loc = dlTree.headers.get("location");
+    check("url-tree redirects download to the link", dlTree.status === 302 && loc === `${mock.base}/openlist/raw/115/readme.txt`, `${dlTree.status} ${loc}`);
+    const mkdirTree = await call("POST", "/api/fs/mkdir", { token, body: { path: "/tree/newdir" } });
+    check("read-only cf-pan plugin rejects mkdir", mkdirTree.status === 403 && mkdirTree.json?.error?.code === "READ_ONLY", mkdirTree.text);
+    const putTree = await call("PUT", "/api/fs/put", {
       token,
       rawBody: new TextEncoder().encode("x"),
-      headers: { "X-Path": encodeURIComponent("/share115/x.txt"), "Content-Type": "text/plain" },
+      headers: { "X-Path": encodeURIComponent("/tree/x.txt"), "Content-Type": "text/plain" },
     });
-    check("read-only preset rejects upload", putShare.status === 403 && putShare.json?.error?.code === "READ_ONLY", putShare.text);
-    const delShare = await call("DELETE", `/api/admin/mounts/${idShare}`, { token });
-    check("delete read-only preset mount", delShare.status === 200, delShare.text);
+    check("read-only cf-pan plugin rejects upload", putTree.status === 403 && putTree.json?.error?.code === "READ_ONLY", putTree.text);
+    const delTree = await call("DELETE", `/api/admin/mounts/${idTree}`, { token });
+    check("delete url-tree mount", delTree.status === 200, delTree.text);
   }
 
-  // Native AutoIndex driver (read-only HTML directory listing)
+  // AutoIndex plugin with user-supplied XPath expressions
   const mkIndex = await call("POST", "/api/admin/mounts", {
     token,
-    body: { path: "/index", driver: "autoindex", config: { url: `${mock.base}/index/` } },
+    body: { path: "/index", driver: "autoindex", config: { url: `${mock.base}/index/`, itemXPath: "//a", nameXPath: "@href" } },
   });
-  check("create autoindex mount", mkIndex.status === 201, mkIndex.text);
+  check("create cf-pan autoindex mount", mkIndex.status === 201, mkIndex.text);
   const idIndex = mkIndex.data?.id;
   if (idIndex) {
     const tIndex = await call("POST", `/api/admin/mounts/${idIndex}/test`, { token });
@@ -472,9 +509,50 @@ async function main() {
     check("delete autoindex mount", delIndex.status === 200, delIndex.text);
   }
 
-  // Native GitHub driver config validation (no network needed for invalid config)
-  const badGh = await call("POST", "/api/admin/mounts", { token, body: { path: "/gh", driver: "github", config: { repo: "not-a-repo" } } });
-  check("github driver validates repo format", badGh.status === 400, badGh.text);
+  // R2 plugin on top of EdgeOne Blob (ctx.binding → Blob-backed R2Bucket shim)
+  const mkR2 = await call("POST", "/api/admin/mounts", {
+    token,
+    body: { path: "/r2test", driver: "r2", config: { binding: "BUCKET", prefix: "e2e" } },
+  });
+  check("create cf-pan r2 mount (EdgeOne Blob binding shim)", mkR2.status === 201 && mkR2.data?.id, mkR2.text);
+  const idR2 = mkR2.data?.id;
+  if (idR2) {
+    const tR2 = await call("POST", `/api/admin/mounts/${idR2}/test`, { token });
+    check("r2 test ok", tR2.data?.ok === true && /Cloudflare R2/.test(tR2.data?.info || ""), tR2.data);
+    const mkR2Dir = await call("POST", "/api/fs/mkdir", { token, body: { path: "/r2test/docs" } });
+    check("r2 mkdir", mkR2Dir.status === 200, mkR2Dir.text);
+    const putR2 = await call("PUT", "/api/fs/put", {
+      token,
+      rawBody: new TextEncoder().encode("r2 via blob"),
+      headers: { "X-Path": encodeURIComponent("/r2test/docs/a.txt"), "Content-Type": "text/plain" },
+    });
+    check("r2 upload", putR2.status === 200, putR2.text);
+    const lR2 = await call("GET", "/api/fs/list?path=/r2test/docs", { token });
+    check("r2 lists uploaded file", lR2.data?.items?.some((i) => i.name === "a.txt" && i.size === 11), lR2.text.slice(0, 300));
+    const aItem = lR2.data?.items?.find((i) => i.name === "a.txt");
+    const dlR2 = aItem ? await fetch(`${BASE}${aItem.url}`) : { status: 0, text: async () => "" };
+    const dlR2Text = await dlR2.text();
+    check("r2 download returns content", dlR2.status === 200 && dlR2Text === "r2 via blob", `${dlR2.status} ${dlR2Text}`);
+    const rangeRes = aItem ? await fetch(`${BASE}${aItem.url}`, { headers: { Range: "bytes=3-5" } }) : { status: 0, text: async () => "" };
+    const rangeText = await rangeRes.text();
+    check("r2 download honours Range", rangeRes.status === 206 && rangeText === "via", `${rangeRes.status} ${rangeText}`);
+    const renR2 = await call("POST", "/api/fs/rename", { token, body: { path: "/r2test/docs/a.txt", name: "b.txt" } });
+    check("r2 rename", renR2.status === 200, renR2.text);
+    const lR2b = await call("GET", "/api/fs/list?path=/r2test/docs", { token });
+    check("r2 sees renamed file", lR2b.data?.items?.some((i) => i.name === "b.txt"), lR2b.text.slice(0, 300));
+    const delR2 = await call("POST", "/api/fs/remove", { token, body: { paths: ["/r2test/docs"] } });
+    check("r2 remove folder", delR2.status === 200, delR2.text);
+    const lR2c = await call("GET", "/api/fs/list?path=/r2test", { token });
+    check("r2 folder removed", lR2c.status === 200 && !lR2c.data?.items?.some((i) => i.name === "docs"), lR2c.text.slice(0, 300));
+    const delMountR2 = await call("DELETE", `/api/admin/mounts/${idR2}`, { token });
+    check("delete r2 mount", delMountR2.status === 200, delMountR2.text);
+  }
+
+  // cf-pan plugin config validation (no network needed for invalid config)
+  const badGh = await call("POST", "/api/admin/mounts", { token, body: { path: "/gh", driver: "github", config: { owner: "octocat" } } });
+  check("github plugin requires repo field", badGh.status === 400 && /Repository/.test(badGh.text), badGh.text);
+  const badS3 = await call("POST", "/api/admin/mounts", { token, body: { path: "/s3", driver: "s3", config: {} } });
+  check("s3 plugin requires endpoint/bucket fields", badS3.status === 400, badS3.text);
 
   /* ------------------------------- users -------------------------------- */
   const mkUser = await call("POST", "/api/admin/users", {

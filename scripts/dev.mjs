@@ -36,6 +36,14 @@ await build({
   format: "esm",
   platform: "node",
   target: "node20",
+  alias: {
+    "@cf-pan/sdk": path.join(rootDir, "server/cfp/sdk/index.ts"),
+    "@cf-pan/driver-webdav": path.join(rootDir, "server/cfp/plugins/webdav/index.ts"),
+    "cloudflare:sockets": path.join(rootDir, "server/cfp/shims/sockets.js"),
+  },
+  banner: {
+    js: ['import { createRequire as __eoCreateRequire } from "node:module";', "const require = __eoCreateRequire(import.meta.url);"].join("\n"),
+  },
   plugins: [
     {
       name: "mock-blob",
