@@ -3249,7 +3249,7 @@ function createS3Driver({ config = {} }) {
 
 // server/drivers/openlist.js
 var tokenCache = /* @__PURE__ */ new Map();
-function createOpenlistDriver({ config = {} }) {
+function createOpenlistDriver({ config = {}, label = "OpenList" }) {
   const base = String(config.url || "").trim().replace(/\/+$/, "");
   if (!base) throw new ApiError("BAD_CONFIG", "OpenList 服务地址不能为空");
   const basePath = normalizePath(config.basePath || "/");
@@ -3399,16 +3399,570 @@ function createOpenlistDriver({ config = {} }) {
   }
   async function test() {
     await call("/api/fs/list", { path: basePath, password: "", page: 1, per_page: 1, refresh: false });
-    return { ok: true, info: `OpenList 连接成功（根目录 ${basePath}）` };
+    return { ok: true, info: `OpenList 连接成功（${label} · 根目录 ${basePath}）` };
   }
   return { list, stat, get, put, mkdir, remove, move, copy, rename, link, test };
 }
 
+// server/drivers/github.js
+var API = "https://api.github.com";
+function encodeSegments(p) {
+  return p.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+}
+function toBytes(body) {
+  if (body instanceof Uint8Array) return body;
+  if (body instanceof ArrayBuffer) return new Uint8Array(body);
+  return new Response(body).arrayBuffer().then((b) => new Uint8Array(b));
+}
+function createGithubDriver({ config = {} }) {
+  const repo = String(config.repo || "").trim().replace(/^\/+|\/+$/g, "");
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new ApiError("BAD_CONFIG", "GitHub 仓库格式应为 owner/repo，例如 octocat/Hello-World");
+  const token = String(config.token || "").trim();
+  const ref = String(config.ref || "").trim();
+  const rootPath = normalizePath(config.path || "/");
+  let defaultBranch = ref;
+  async function api(path, { method = "GET", body, headers = {} } = {}) {
+    const h = {
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "eo-pan",
+      ...headers
+    };
+    if (token) h.Authorization = `Bearer ${token}`;
+    if (body !== void 0) h["Content-Type"] = "application/json";
+    let res;
+    try {
+      res = await fetch(`${API}${path}`, { method, headers: h, body: body === void 0 ? void 0 : JSON.stringify(body) });
+    } catch (err) {
+      throw new ApiError("UPSTREAM_ERROR", `无法连接 GitHub: ${err?.message || err}`, 502);
+    }
+    if (res.status === 404) return null;
+    const json2 = await res.json().catch(() => null);
+    if (!res.ok) {
+      throw new ApiError("UPSTREAM_ERROR", `GitHub 错误: ${json2?.message || `HTTP ${res.status}`}`, 502);
+    }
+    return json2;
+  }
+  async function branch() {
+    if (defaultBranch) return defaultBranch;
+    const info = await api(`/repos/${repo}`);
+    if (!info) throw new ApiError("UPSTREAM_ERROR", `GitHub 仓库 ${repo} 不存在或无权访问`, 404);
+    defaultBranch = info.default_branch || "main";
+    return defaultBranch;
+  }
+  const fullPath = (rel) => {
+    const p = normalizePath(rel);
+    return rootPath === "/" ? p : joinPath(rootPath, p);
+  };
+  async function contentsPath(rel) {
+    const encoded = encodeSegments(fullPath(rel));
+    return `/repos/${repo}/contents${encoded ? `/${encoded}` : ""}?ref=${encodeURIComponent(await branch())}`;
+  }
+  function toItem(entry, name) {
+    const isDir = entry.type === "dir";
+    return {
+      name: name || entry.name,
+      isDir,
+      size: isDir ? 0 : Number(entry.size) || 0,
+      modified: 0,
+      mime: isDir ? void 0 : guessMime(name || entry.name)
+    };
+  }
+  async function list(rel) {
+    const data = await api(await contentsPath(rel));
+    if (!data) throw errors.notFound();
+    if (!Array.isArray(data)) throw new ApiError("NOT_A_DIRECTORY", "不是文件夹", 400);
+    return data.map((e) => toItem(e));
+  }
+  async function stat(rel) {
+    const p = normalizePath(rel);
+    if (p === "/") return { name: "/", isDir: true, size: 0, modified: 0 };
+    const data = await api(await contentsPath(p));
+    if (!data) return null;
+    if (Array.isArray(data)) return { name: baseName(p), isDir: true, size: 0, modified: 0 };
+    return toItem(data, baseName(p));
+  }
+  async function link(rel) {
+    if (token) return null;
+    const data = await api(await contentsPath(rel));
+    if (!data || Array.isArray(data) || !data.download_url) return null;
+    return { url: data.download_url };
+  }
+  async function get(rel, { range, method } = {}) {
+    const headers = {};
+    if (range) headers.Range = range;
+    const full = fullPath(rel);
+    let url;
+    if (token) {
+      url = `${API}/repos/${repo}/contents/${encodeSegments(full)}?ref=${encodeURIComponent(await branch())}`;
+      headers.Accept = "application/vnd.github.raw+json";
+      headers.Authorization = `Bearer ${token}`;
+      headers["X-GitHub-Api-Version"] = "2022-11-28";
+      headers["User-Agent"] = "eo-pan";
+    } else {
+      url = `https://raw.githubusercontent.com/${repo}/${encodeSegments(await branch())}/${encodeSegments(full)}`;
+      headers["User-Agent"] = "eo-pan";
+    }
+    let res;
+    try {
+      res = await fetch(url, { method: method === "HEAD" ? "HEAD" : "GET", headers });
+    } catch (err) {
+      throw new ApiError("UPSTREAM_ERROR", `GitHub 下载失败: ${err?.message || err}`, 502);
+    }
+    if (res.status === 404) throw errors.notFound();
+    if (!res.ok && res.status !== 206) {
+      throw new ApiError("UPSTREAM_ERROR", `GitHub 下载失败: HTTP ${res.status}`, 502);
+    }
+    return proxyResponse(res, { dropBody: method === "HEAD" });
+  }
+  async function put(rel, body, { mime } = {}) {
+    const full = fullPath(rel);
+    const buf = await toBytes(body);
+    const existing = await api(await contentsPath(rel));
+    const payload = {
+      message: `Upload ${baseName(rel)} via eo-pan`,
+      content: Buffer.from(buf).toString("base64"),
+      branch: await branch()
+    };
+    if (existing && !Array.isArray(existing) && existing.sha) payload.sha = existing.sha;
+    const json2 = await api(`/repos/${repo}/contents/${encodeSegments(full)}`, { method: "PUT", body: payload });
+    if (!json2) throw new ApiError("UPSTREAM_ERROR", "GitHub 上传失败", 502);
+    return { size: buf.byteLength, mime: mime || guessMime(rel), mtime: Date.now() };
+  }
+  async function remove(rel, { isDir } = {}) {
+    const full = fullPath(rel);
+    if (isDir) {
+      const children = await list(rel);
+      for (const child of children) {
+        await remove(joinPath(rel, child.name), { isDir: child.isDir });
+      }
+      return;
+    }
+    const existing = await api(await contentsPath(rel));
+    if (!existing || Array.isArray(existing)) throw errors.notFound();
+    const json2 = await api(`/repos/${repo}/contents/${encodeSegments(full)}`, {
+      method: "DELETE",
+      body: { message: `Delete ${baseName(rel)} via eo-pan`, sha: existing.sha, branch: await branch() }
+    });
+    if (!json2) throw new ApiError("UPSTREAM_ERROR", "GitHub 删除失败", 502);
+  }
+  async function test() {
+    const info = await api(`/repos/${repo}`);
+    if (!info) throw new ApiError("UPSTREAM_ERROR", `GitHub 仓库 ${repo} 不存在或无权访问`, 404);
+    defaultBranch = ref || info.default_branch || defaultBranch;
+    return {
+      ok: true,
+      info: `GitHub 仓库 ${info.full_name || repo} 连接成功（分支 ${defaultBranch}${info.private ? "，私有" : ""}）`
+    };
+  }
+  return { list, stat, get, put, remove, link, test };
+}
+
+// server/drivers/github-releases.js
+var API2 = "https://api.github.com";
+function createGithubReleasesDriver({ config = {} }) {
+  const repo = String(config.repo || "").trim().replace(/^\/+|\/+$/g, "");
+  if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw new ApiError("BAD_CONFIG", "GitHub 仓库格式应为 owner/repo，例如 octocat/Hello-World");
+  const token = String(config.token || "").trim();
+  const includePre = config.includePrerelease === true || config.includePrerelease === "true";
+  let cache = null;
+  async function api(path) {
+    const headers = { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "eo-pan" };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    let res;
+    try {
+      res = await fetch(`${API2}${path}`, { headers });
+    } catch (err) {
+      throw new ApiError("UPSTREAM_ERROR", `无法连接 GitHub: ${err?.message || err}`, 502);
+    }
+    if (res.status === 404) return null;
+    const json2 = await res.json().catch(() => null);
+    if (!res.ok) throw new ApiError("UPSTREAM_ERROR", `GitHub 错误: ${json2?.message || `HTTP ${res.status}`}`, 502);
+    return json2;
+  }
+  const tagDir = (tag) => String(tag || "").replace(/\//g, "_");
+  async function releases(force = false) {
+    if (!force && cache && Date.now() - cache.at < 6e4) return cache.list;
+    const all = [];
+    for (let page = 1; page <= 3; page += 1) {
+      const batch = await api(`/repos/${repo}/releases?per_page=100&page=${page}`);
+      if (!Array.isArray(batch) || batch.length === 0) break;
+      all.push(...batch);
+      if (batch.length < 100) break;
+    }
+    const list2 = all.filter((r) => !r.draft && (includePre || !r.prerelease));
+    cache = { at: Date.now(), list: list2 };
+    return list2;
+  }
+  function releaseByName(list2, name) {
+    return list2.find((r) => tagDir(r.tag_name) === name) || null;
+  }
+  function assetItem(a) {
+    return {
+      name: a.name,
+      isDir: false,
+      size: Number(a.size) || 0,
+      modified: a.updated_at ? Date.parse(a.updated_at) || 0 : 0,
+      mime: guessMime(a.name)
+    };
+  }
+  async function list(rel) {
+    const p = normalizePath(rel);
+    const rs = await releases();
+    if (p === "/") {
+      return rs.map((r) => ({
+        name: tagDir(r.tag_name),
+        isDir: true,
+        size: 0,
+        modified: r.published_at ? Date.parse(r.published_at) || 0 : 0
+      }));
+    }
+    const segs = p.split("/").filter(Boolean);
+    if (segs.length === 1) {
+      const r = releaseByName(rs, segs[0]);
+      if (!r) throw errors.notFound();
+      return (r.assets || []).map(assetItem);
+    }
+    throw errors.notFound();
+  }
+  async function findAsset(rel) {
+    const segs = normalizePath(rel).split("/").filter(Boolean);
+    if (segs.length !== 2) return null;
+    const r = releaseByName(await releases(), segs[0]);
+    if (!r) return null;
+    const asset = (r.assets || []).find((a) => a.name === segs[1]);
+    return asset ? { release: r, asset } : null;
+  }
+  async function stat(rel) {
+    const p = normalizePath(rel);
+    if (p === "/") return { name: "/", isDir: true, size: 0, modified: 0 };
+    const segs = p.split("/").filter(Boolean);
+    if (segs.length === 1) {
+      const r = releaseByName(await releases(), segs[0]);
+      if (!r) return null;
+      return { name: segs[0], isDir: true, size: 0, modified: r.published_at ? Date.parse(r.published_at) || 0 : 0 };
+    }
+    const found = await findAsset(p);
+    if (!found) return null;
+    return { ...assetItem(found.asset), name: found.asset.name };
+  }
+  async function link(rel) {
+    const found = await findAsset(rel);
+    if (!found) throw errors.notFound();
+    if (token) return null;
+    return { url: found.asset.browser_download_url };
+  }
+  async function get(rel, { range, method } = {}) {
+    const found = await findAsset(rel);
+    if (!found) throw errors.notFound();
+    const headers = {};
+    if (range) headers.Range = range;
+    let url;
+    if (token) {
+      url = `${API2}/repos/${repo}/releases/assets/${found.asset.id}`;
+      headers.Accept = "application/octet-stream";
+      headers.Authorization = `Bearer ${token}`;
+      headers["X-GitHub-Api-Version"] = "2022-11-28";
+      headers["User-Agent"] = "eo-pan";
+    } else {
+      url = found.asset.browser_download_url;
+      headers["User-Agent"] = "eo-pan";
+    }
+    let res;
+    try {
+      res = await fetch(url, { method: method === "HEAD" ? "HEAD" : "GET", headers });
+    } catch (err) {
+      throw new ApiError("UPSTREAM_ERROR", `GitHub Releases 下载失败: ${err?.message || err}`, 502);
+    }
+    if (res.status === 404) throw errors.notFound();
+    if (!res.ok && res.status !== 206) {
+      throw new ApiError("UPSTREAM_ERROR", `GitHub Releases 下载失败: HTTP ${res.status}`, 502);
+    }
+    return proxyResponse(res, { dropBody: method === "HEAD" });
+  }
+  async function test() {
+    const info = await api(`/repos/${repo}`);
+    if (!info) throw new ApiError("UPSTREAM_ERROR", `GitHub 仓库 ${repo} 不存在或无权访问`, 404);
+    const rs = await releases(true);
+    return { ok: true, info: `GitHub Releases 连接成功（${info.full_name || repo}，共 ${rs.length} 个发布）` };
+  }
+  return { list, stat, get, link, test };
+}
+
+// server/drivers/autoindex.js
+function createAutoindexDriver({ config = {} }) {
+  const raw2 = String(config.url || "").trim();
+  if (!raw2) throw new ApiError("BAD_CONFIG", "AutoIndex 地址不能为空");
+  let rootUrl;
+  try {
+    rootUrl = new URL(raw2.endsWith("/") ? raw2 : `${raw2}/`);
+  } catch {
+    throw new ApiError("BAD_CONFIG", "AutoIndex 地址格式不正确");
+  }
+  const auth = config.username ? `Basic ${Buffer.from(`${config.username}:${config.password || ""}`).toString("base64")}` : "";
+  function urlFor(rel, isDir) {
+    const p = normalizePath(rel);
+    if (p === "/") return rootUrl.href;
+    const encoded = p.split("/").filter(Boolean).map(encodeURIComponent).join("/");
+    return new URL(encoded + (isDir ? "/" : ""), rootUrl.href).href;
+  }
+  async function fetchUrl(url, { method = "GET", range } = {}) {
+    const headers = {};
+    if (auth) headers.Authorization = auth;
+    if (range) headers.Range = range;
+    try {
+      return await fetch(url, { method, headers });
+    } catch (err) {
+      throw new ApiError("UPSTREAM_ERROR", `无法连接 AutoIndex: ${err?.message || err}`, 502);
+    }
+  }
+  function parseLinks(html, pageUrl) {
+    const items = [];
+    const seen = /* @__PURE__ */ new Set();
+    const re = /<a\s+[^>]*href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+    let m;
+    while (m = re.exec(html)) {
+      const href = m[1].trim();
+      if (!href || href.startsWith("#") || href.startsWith("?") || href.startsWith("../") || href === "./") continue;
+      let target;
+      try {
+        target = new URL(href, pageUrl);
+      } catch {
+        continue;
+      }
+      if (target.origin !== rootUrl.origin || !target.pathname.startsWith(rootUrl.pathname)) continue;
+      if (target.pathname === rootUrl.pathname) continue;
+      const isDir = href.endsWith("/");
+      const clean = target.pathname.replace(/\/+$/, "");
+      let name;
+      try {
+        name = decodeURIComponent(clean.slice(clean.lastIndexOf("/") + 1));
+      } catch {
+        name = clean.slice(clean.lastIndexOf("/") + 1);
+      }
+      if (!name || name === "." || name === ".." || seen.has(name)) continue;
+      seen.add(name);
+      items.push({
+        name,
+        isDir,
+        size: 0,
+        modified: 0,
+        mime: isDir ? void 0 : guessMime(name),
+        href: target.href
+      });
+    }
+    return items;
+  }
+  async function list(rel) {
+    const url = urlFor(rel, true);
+    const res = await fetchUrl(url);
+    if (res.status === 404) throw errors.notFound();
+    if (!res.ok) throw new ApiError("UPSTREAM_ERROR", `AutoIndex 返回 HTTP ${res.status}`, 502);
+    const html = await res.text();
+    return parseLinks(html, url).map(({ href, ...item }) => item);
+  }
+  async function stat(rel) {
+    const p = normalizePath(rel);
+    if (p === "/") return { name: "/", isDir: true, size: 0, modified: 0 };
+    const items = await list(parentPath(p));
+    return items.find((it) => it.name === baseName(p)) || null;
+  }
+  async function link(rel) {
+    const st = await stat(rel);
+    if (!st) throw errors.notFound();
+    return { url: urlFor(rel, !!st.isDir) };
+  }
+  async function get(rel, { range, method } = {}) {
+    const url = urlFor(rel, false);
+    const res = await fetchUrl(url, { method: method === "HEAD" ? "HEAD" : "GET", range });
+    if (res.status === 404) throw errors.notFound();
+    if (!res.ok && res.status !== 206) {
+      throw new ApiError("UPSTREAM_ERROR", `AutoIndex 下载失败: HTTP ${res.status}`, 502);
+    }
+    return proxyResponse(res, { dropBody: method === "HEAD" });
+  }
+  async function test() {
+    const res = await fetchUrl(rootUrl.href);
+    if (!res.ok) throw new ApiError("UPSTREAM_ERROR", `AutoIndex 返回 HTTP ${res.status}`, 502);
+    const html = await res.text();
+    const count = parseLinks(html, rootUrl.href).length;
+    return { ok: true, info: `AutoIndex 连接成功（${rootUrl.href}，发现 ${count} 个条目）` };
+  }
+  return { list, stat, get, link, test };
+}
+
+// server/drivers/catalog.js
+function openlistConfig(displayName, badge) {
+  return [
+    {
+      key: "url",
+      label: "OpenList 服务地址",
+      type: "url",
+      required: true,
+      placeholder: "https://openlist.example.com",
+      help: `OpenList / AList 服务地址；请先在 OpenList 中添加「${displayName}」存储（驱动名 ${badge}）`
+    },
+    {
+      key: "token",
+      label: "API Token",
+      type: "password",
+      secret: true,
+      help: "可选；填写后优先使用 Token，不再用账号密码登录 OpenList"
+    },
+    { key: "username", label: "OpenList 用户名", type: "string", placeholder: "留空表示仅用 Token" },
+    { key: "password", label: "OpenList 密码", type: "password", secret: true },
+    {
+      key: "basePath",
+      label: "远程根目录",
+      type: "string",
+      default: "/",
+      placeholder: "/",
+      help: "OpenList 中该存储的挂载路径，例如 /115；默认 / 表示 OpenList 根目录"
+    }
+  ];
+}
+var PRESETS = [
+  ["115", "115网盘", "115 Cloud", "proxy", false],
+  ["115-open", "115开放平台", "115 Open", "proxy", false],
+  ["115-share", "115分享", "115 Share", "proxy", true],
+  ["123", "123云盘", "123Pan", "proxy", false],
+  ["123-link", "123云盘直链", "123PanLink", "redirect", true],
+  ["123-open", "123云盘开放平台", "123 Open", "redirect", false],
+  ["123-share", "123云盘分享", "123PanShare", "proxy", true],
+  ["139", "中国移动云盘", "139Yun", "redirect", false],
+  ["189", "天翼云盘", "189Cloud", "redirect", false],
+  ["189-tv", "天翼云盘 TV", "189CloudTV", "proxy", false],
+  ["189pc", "天翼云盘客户端", "189CloudPC", "redirect", false],
+  ["alias", "Alias", "Alias", "proxy", false],
+  ["alidoc", "钉钉文档", "AliDoc", "proxy", false],
+  ["aliyundrive", "阿里云盘", "Aliyundrive", "proxy", false],
+  ["aliyundrive-open", "阿里云盘 Open", "AliyundriveOpen", "redirect", false],
+  ["aliyundrive-share", "阿里云盘分享", "AliyundriveShare", "proxy", true],
+  ["azure-blob", "Azure Blob Storage", "Azure Blob Storage", "redirect", false],
+  ["baidu-netdisk", "百度网盘", "BaiduNetdisk", "proxy", false],
+  ["baidu-photo", "一刻相册", "BaiduPhoto", "proxy", false],
+  ["bunny-storage", "Bunny Storage", "Bunny Storage", "redirect", false],
+  ["chaoxing", "超星小组盘", "ChaoXingGroupDrive", "proxy", false],
+  ["chunk", "Chunk", "Chunk", "proxy", false],
+  ["cloudflare-imgbed", "CloudFlare ImgBed", "cloudflare_imgbed", "redirect", false],
+  ["cloudreve", "Cloudreve", "Cloudreve", "proxy", false],
+  ["cloudreve-v4", "Cloudreve V4", "Cloudreve V4", "proxy", false],
+  ["cnb-releases", "CNB Releases", "CNB Releases", "redirect", false],
+  ["crypt", "Crypt", "Crypt", "proxy", false],
+  ["ctfile", "城通网盘", "CtFile", "proxy", false],
+  ["degoo", "Degoo", "Degoo", "redirect", false],
+  ["doubao", "豆包", "Doubao", "proxy", false],
+  ["doubao-new", "豆包 (新版)", "DoubaoNew", "proxy", false],
+  ["doubao-share", "豆包分享", "DoubaoShare", "proxy", true],
+  ["dropbox", "Dropbox", "Dropbox", "redirect", false],
+  ["emby", "Emby", "Emby", "proxy", true],
+  ["febbox", "FebBox", "FebBox", "redirect", false],
+  ["ftp", "FTP", "FTP", "proxy", false],
+  ["google-drive", "Google Drive", "GoogleDrive", "proxy", false],
+  ["google-photo", "Google Photos", "GooglePhoto", "proxy", true],
+  ["guangyapan", "光鸭云盘", "GuangYaPan", "redirect", false],
+  ["halalcloud-open", "HalalCloud Open", "HalalCloudOpen", "redirect", false],
+  ["ilanzou", "蓝奏云优享版 / 飞机盘", "ILanZou, FeijiPan", "redirect", false],
+  ["ipfs-api", "IPFS API", "IPFS API", "redirect", false],
+  ["kodbox", "KodBox", "KodBox", "proxy", false],
+  ["lanzou", "蓝奏云", "Lanzou", "proxy", false],
+  ["lenovonas-share", "联想个人云分享", "LenovoNasShare", "proxy", true],
+  ["mediafire", "MediaFire", "MediaFire", "proxy", false],
+  ["mediatrack", "MediaTrack", "MediaTrack", "redirect", false],
+  ["mega", "MEGA", "Mega_nz", "proxy", false],
+  ["misskey", "Misskey", "Misskey", "redirect", false],
+  ["mopan", "魔盘", "MoPan", "redirect", false],
+  ["netease-music", "网易云音乐", "NeteaseMusic", "redirect", false],
+  ["onedrive", "OneDrive / SharePoint", "OneDrive", "redirect", false],
+  ["onedrive-app", "OneDrive App", "OnedriveAPP", "redirect", false],
+  ["onedrive-sharelink", "OneDrive Sharelink", "Onedrive Sharelink", "redirect", false],
+  ["openlist-share", "OpenList Share", "OpenListShare", "redirect", true],
+  ["pikpak", "PikPak", "PikPak", "redirect", false],
+  ["pikpak-share", "PikPak 分享", "PikPakShare", "redirect", true],
+  ["proton-drive", "Proton Drive", "ProtonDrive", "proxy", true],
+  ["quark-open", "夸克网盘 Open", "QuarkOpen", "proxy", false],
+  ["quark-uc", "夸克网盘 / UC网盘", "Quark, UC", "redirect", false],
+  ["quark-uc-tv", "夸克网盘 TV / UC网盘 TV", "QuarkTV, UCTV", "redirect", true],
+  ["seafile", "Seafile", "Seafile", "redirect", false],
+  ["strm", "Strm", "Strm", "proxy", true],
+  ["teambition", "Teambition", "Teambition", "redirect", false],
+  ["teldrive", "Teldrive", "Teldrive", "redirect", false],
+  ["terabox", "TeraBox", "Terabox", "proxy", false],
+  ["thunder", "迅雷云盘", "Thunder, ThunderExpert", "proxy", false],
+  ["thunder-browser", "迅雷浏览器", "ThunderBrowser, ThunderBrowserExpert", "proxy", false],
+  ["thunderx", "ThunderX", "ThunderX, ThunderXExpert", "proxy", false],
+  ["url-tree", "URL Tree", "UrlTree", "redirect", true],
+  ["uss", "又拍云 USS", "USS", "redirect", false],
+  ["weiyun", "腾讯微云", "WeiYun", "proxy", false],
+  ["wopan", "联通云盘", "WoPan", "redirect", false],
+  ["wps", "WPS 云盘", "WPS", "proxy", false],
+  ["yandex-disk", "Yandex Disk", "YandexDisk", "redirect", false]
+];
+var PRESET_DRIVERS = PRESETS.map(([name, displayName, badge, downloadMode, readOnly]) => ({
+  name,
+  displayName,
+  badge,
+  group: "内置驱动",
+  mode: "openlist",
+  description: `${displayName} · 经 OpenList 的 ${badge} 驱动接入${readOnly ? "（只读）" : ""}；需先部署 OpenList 并在其中添加该存储`,
+  icon: "openlist",
+  version: "1.0.0",
+  defaultDownloadMode: downloadMode,
+  readOnly,
+  capabilities: {
+    mkdir: !readOnly,
+    rename: !readOnly,
+    move: !readOnly,
+    copy: !readOnly,
+    remove: !readOnly,
+    upload: !readOnly,
+    range: true
+  },
+  config: openlistConfig(displayName, badge),
+  create: (opts) => createOpenlistDriver({ ...opts, label: displayName })
+}));
+var KOOFR_DRIVER = {
+  name: "koofr",
+  displayName: "Koofr",
+  badge: "WebDav",
+  group: "内置驱动",
+  mode: "webdav",
+  description: "Koofr 网盘 · 通过 Koofr 的 WebDAV 接口原生接入（使用账号邮箱与应用密码）",
+  icon: "webdav",
+  version: "1.0.0",
+  defaultDownloadMode: "proxy",
+  capabilities: { mkdir: true, rename: true, move: true, copy: true, remove: true, upload: true, range: true },
+  config: [
+    {
+      key: "url",
+      label: "WebDAV 地址",
+      type: "url",
+      default: "https://app.koofr.net/dav/Koofr",
+      required: true,
+      help: "Koofr 的 WebDAV 地址，通常为 https://app.koofr.net/dav/Koofr"
+    },
+    { key: "username", label: "Koofr 账号邮箱", type: "string", required: true, placeholder: "you@example.com" },
+    {
+      key: "password",
+      label: "应用密码",
+      type: "password",
+      secret: true,
+      required: true,
+      help: "在 Koofr 设置中生成的应用密码（App Password），不是登录密码"
+    },
+    { key: "basePath", label: "远程根目录", type: "string", default: "/", placeholder: "/" }
+  ],
+  create: createWebdavDriver
+};
+
 // server/drivers/index.js
-var DRIVERS = [
+var NATIVE_DRIVERS = [
   {
     name: "blob",
     displayName: "EdgeOne Blob",
+    badge: "EdgeOne Blob",
+    group: "内置驱动",
+    mode: "native",
     description: "EdgeOne Makers 内置分布式对象存储，免配置即用，大文件支持浏览器直传",
     icon: "blob",
     version: "1.0.0",
@@ -3437,6 +3991,9 @@ var DRIVERS = [
   {
     name: "webdav",
     displayName: "WebDAV",
+    badge: "WebDav",
+    group: "内置驱动",
+    mode: "native",
     description: "挂载任意 WebDAV 服务：Nextcloud、AList、Infuse、其他 eo-pan 实例…",
     icon: "webdav",
     version: "1.0.0",
@@ -3460,6 +4017,9 @@ var DRIVERS = [
   {
     name: "s3",
     displayName: "S3 兼容存储",
+    badge: "S3",
+    group: "内置驱动",
+    mode: "native",
     description: "AWS S3、MinIO、Cloudflare R2、阿里云 OSS、腾讯云 COS、Backblaze B2 等",
     icon: "s3",
     version: "1.0.0",
@@ -3491,8 +4051,11 @@ var DRIVERS = [
   },
   {
     name: "openlist",
-    displayName: "OpenList / AList",
-    description: "经 OpenList 接入 115、阿里云盘、夸克、百度网盘、迅雷等 40+ 网盘",
+    displayName: "OpenList / AList v3",
+    badge: "OpenList, AList V3",
+    group: "内置驱动",
+    mode: "native",
+    description: "挂载远程 OpenList / AList v3 服务的目录，可桥接本地磁盘、SFTP、SMB 及所有 OpenList 支持的网盘",
     icon: "openlist",
     version: "1.0.0",
     defaultDownloadMode: "redirect",
@@ -3505,8 +4068,64 @@ var DRIVERS = [
       { key: "basePath", label: "远程根目录", type: "string", default: "/", placeholder: "/" }
     ],
     create: createOpenlistDriver
+  },
+  {
+    name: "github",
+    displayName: "GitHub Repository",
+    badge: "GitHub API",
+    group: "内置驱动",
+    mode: "native",
+    description: "把 GitHub 仓库的某个分支当作网盘：上传 / 删除会产生提交，不支持空文件夹",
+    icon: "github",
+    version: "1.0.0",
+    defaultDownloadMode: "redirect",
+    capabilities: { mkdir: false, rename: true, move: true, copy: true, remove: true, upload: true, range: true },
+    config: [
+      { key: "repo", label: "仓库", type: "string", required: true, placeholder: "owner/repo" },
+      { key: "ref", label: "分支 / 标签 / Commit", type: "string", placeholder: "留空使用默认分支" },
+      { key: "path", label: "仓库内目录", type: "string", default: "/", placeholder: "/", help: "只挂载仓库中的某个目录，默认 /" },
+      { key: "token", label: "Personal Access Token", type: "password", secret: true, help: "公开仓库只读可留空；上传、删除或私有仓库需填写有 repo 权限的 Token" }
+    ],
+    create: createGithubDriver
+  },
+  {
+    name: "github-releases",
+    displayName: "GitHub Releases",
+    badge: "GitHub Releases",
+    group: "内置驱动",
+    mode: "native",
+    description: "只读挂载 GitHub 仓库的 Release：每个发布（tag）是一个文件夹，附件即文件",
+    icon: "github-releases",
+    version: "1.0.0",
+    defaultDownloadMode: "redirect",
+    capabilities: { mkdir: false, rename: false, move: false, copy: false, remove: false, upload: false, range: true },
+    config: [
+      { key: "repo", label: "仓库", type: "string", required: true, placeholder: "owner/repo" },
+      { key: "token", label: "Personal Access Token", type: "password", secret: true, help: "可选；私有仓库或避免匿名限流时填写" },
+      { key: "includePrerelease", label: "包含预发布版本", type: "boolean", default: false }
+    ],
+    create: createGithubReleasesDriver
+  },
+  {
+    name: "autoindex",
+    displayName: "AutoIndex",
+    badge: "AutoIndex",
+    group: "内置驱动",
+    mode: "native",
+    description: "只读挂载 nginx / Apache 风格的目录索引页面（如镜像站、下载站目录）",
+    icon: "autoindex",
+    version: "1.0.0",
+    defaultDownloadMode: "redirect",
+    capabilities: { mkdir: false, rename: false, move: false, copy: false, remove: false, upload: false, range: true },
+    config: [
+      { key: "url", label: "目录地址", type: "url", required: true, placeholder: "https://mirrors.example.com/files/", help: "目录索引页地址，通常以 / 结尾" },
+      { key: "username", label: "Basic 用户名", type: "string", placeholder: "留空表示匿名访问" },
+      { key: "password", label: "Basic 密码", type: "password", secret: true }
+    ],
+    create: createAutoindexDriver
   }
 ];
+var DRIVERS = [...NATIVE_DRIVERS, KOOFR_DRIVER, ...PRESET_DRIVERS];
 var BY_NAME = new Map(DRIVERS.map((d) => [d.name, d]));
 function getManifest(name) {
   return BY_NAME.get(name) || null;
@@ -3547,6 +4166,13 @@ function canWrite(user) {
 }
 function canDelete(user) {
   return user?.role === "admin" || !!user?.perms?.delete;
+}
+var CAP_LABELS = { mkdir: "新建文件夹", upload: "上传", remove: "删除", rename: "重命名", move: "移动", copy: "复制" };
+function assertCapability(mount, cap) {
+  const caps = driverCapabilities(mount.driver);
+  if (caps[cap] === false) {
+    throw new ApiError("READ_ONLY", `当前挂载为只读存储，不支持${CAP_LABELS[cap] || "此操作"}`, 403);
+  }
 }
 async function enabledMounts(env) {
   const mounts = await getMounts(env);
@@ -3689,10 +4315,12 @@ async function resolveForWrite(env, user, userPath) {
 }
 async function mkdirPath(env, user, userPath) {
   const t = await resolveForWrite(env, user, userPath);
+  assertCapability(t.mount, "mkdir");
   await t.driver.mkdir(t.rel);
 }
 async function putFile(env, user, userPath, body, mime) {
   const t = await resolveForWrite(env, user, userPath);
+  assertCapability(t.mount, "upload");
   const meta = await t.driver.put(t.rel, body, { mime: mime || guessMime(t.rel) });
   return {
     name: baseName(userPath),
@@ -3706,6 +4334,7 @@ async function putFile(env, user, userPath, body, mime) {
 async function removePaths(env, user, paths) {
   for (const p of paths || []) {
     const t = await resolveForWrite(env, user, p);
+    assertCapability(t.mount, "remove");
     const st = await t.driver.stat(t.rel);
     if (!st) throw errors.notFound(`「${baseName(p)}」不存在`);
     await t.driver.remove(t.rel, { isDir: !!st.isDir });
@@ -3715,6 +4344,7 @@ async function renamePath(env, user, userPath, newName) {
   const nameError = validateName(newName);
   if (nameError) throw errors.badRequest(nameError);
   const t = await resolveForWrite(env, user, userPath);
+  assertCapability(t.mount, "rename");
   if (baseName(userPath) === newName) return;
   const st = await t.driver.stat(t.rel);
   if (!st) throw errors.notFound();
@@ -3749,6 +4379,8 @@ async function copyTree(src, srcRel, dst, dstRel, isDir) {
 async function moveTo(env, user, srcPath, dstPath) {
   const src = await resolveForWrite(env, user, srcPath);
   const dst = await resolveForWrite(env, user, dstPath);
+  assertCapability(src.mount, "move");
+  assertCapability(dst.mount, "upload");
   if (src.real === dst.real) return;
   if (isUnder(src.real, dst.real)) throw new ApiError("INVALID_TARGET", "不能移动到自身或其子目录中", 400);
   const st = await src.driver.stat(src.rel);
@@ -3763,6 +4395,8 @@ async function moveTo(env, user, srcPath, dstPath) {
 async function copyTo(env, user, srcPath, dstPath) {
   const src = await resolveForWrite(env, user, srcPath);
   const dst = await resolveForWrite(env, user, dstPath);
+  assertCapability(src.mount, "copy");
+  assertCapability(dst.mount, "upload");
   if (src.real === dst.real) throw new ApiError("INVALID_TARGET", "源路径和目标路径相同", 400);
   if (isUnder(src.real, dst.real)) throw new ApiError("INVALID_TARGET", "不能复制到自身或其子目录中", 400);
   const st = await src.driver.stat(src.rel);
@@ -3805,6 +4439,7 @@ async function openFile(env, user, userPath, { range, method } = {}) {
 }
 async function createUploadUrl(env, user, userPath, { mime } = {}) {
   const t = await resolveForWrite(env, user, userPath);
+  assertCapability(t.mount, "upload");
   if (typeof t.driver.createUploadUrl !== "function") return null;
   const res = await t.driver.createUploadUrl(t.rel, { mime: mime || guessMime(t.rel) });
   return { ...res, path: normalizePath(userPath) };
