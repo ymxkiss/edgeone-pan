@@ -1,0 +1,20 @@
+eo-pan
+Copyright (C) 2026 eo-pan contributors
+
+eo-pan itself is licensed under the MIT License (see LICENSE).
+
+Vendored third-party code
+-------------------------
+
+* cf-pan driver plugins and SDK — https://github.com/ymxkiss/cf-pan
+  Location: server/cfp/ (sdk/, plugins/, plugins.gen.js, LICENSE, NOTICE)
+  License: GNU AGPL-3.0-only (see server/cfp/LICENSE and server/cfp/NOTICE).
+  Most cf-pan drivers are TypeScript ports of OpenList's Go drivers; plugins/crypt
+  implements rclone's crypt format. See server/cfp/NOTICE for the full attribution.
+  eo-pan modifications to this code: Node.js ports of the SDK crypto/utils helpers
+  (server/cfp/sdk/crypto.ts, server/cfp/sdk/utils.ts) and runtime shims
+  (server/cfp/shims/) so the plugins run on EdgeOne Makers' Node.js runtime.
+
+* npm dependencies bundled into cloud-functions/[[default]].js:
+  hono (MIT), openpgp (LGPL-3.0), bcryptjs (MIT), tweetnacl (Unlicense),
+  scrypt-js (MIT), aws4fetch (MIT).
