@@ -5,11 +5,18 @@ import { createBlobDriver } from "./blob.js";
 import { createWebdavDriver } from "./webdav.js";
 import { createS3Driver } from "./s3.js";
 import { createOpenlistDriver } from "./openlist.js";
+import { createGithubDriver } from "./github.js";
+import { createGithubReleasesDriver } from "./github-releases.js";
+import { createAutoindexDriver } from "./autoindex.js";
+import { KOOFR_DRIVER, PRESET_DRIVERS } from "./catalog.js";
 
-export const DRIVERS = [
+const NATIVE_DRIVERS = [
   {
     name: "blob",
     displayName: "EdgeOne Blob",
+    badge: "EdgeOne Blob",
+    group: "内置驱动",
+    mode: "native",
     description: "EdgeOne Makers 内置分布式对象存储，免配置即用，大文件支持浏览器直传",
     icon: "blob",
     version: "1.0.0",
@@ -38,6 +45,9 @@ export const DRIVERS = [
   {
     name: "webdav",
     displayName: "WebDAV",
+    badge: "WebDav",
+    group: "内置驱动",
+    mode: "native",
     description: "挂载任意 WebDAV 服务：Nextcloud、AList、Infuse、其他 eo-pan 实例…",
     icon: "webdav",
     version: "1.0.0",
@@ -61,6 +71,9 @@ export const DRIVERS = [
   {
     name: "s3",
     displayName: "S3 兼容存储",
+    badge: "S3",
+    group: "内置驱动",
+    mode: "native",
     description: "AWS S3、MinIO、Cloudflare R2、阿里云 OSS、腾讯云 COS、Backblaze B2 等",
     icon: "s3",
     version: "1.0.0",
@@ -92,8 +105,11 @@ export const DRIVERS = [
   },
   {
     name: "openlist",
-    displayName: "OpenList / AList",
-    description: "经 OpenList 接入 115、阿里云盘、夸克、百度网盘、迅雷等 40+ 网盘",
+    displayName: "OpenList / AList v3",
+    badge: "OpenList, AList V3",
+    group: "内置驱动",
+    mode: "native",
+    description: "挂载远程 OpenList / AList v3 服务的目录，可桥接本地磁盘、SFTP、SMB 及所有 OpenList 支持的网盘",
     icon: "openlist",
     version: "1.0.0",
     defaultDownloadMode: "redirect",
@@ -107,7 +123,65 @@ export const DRIVERS = [
     ],
     create: createOpenlistDriver,
   },
+  {
+    name: "github",
+    displayName: "GitHub Repository",
+    badge: "GitHub API",
+    group: "内置驱动",
+    mode: "native",
+    description: "把 GitHub 仓库的某个分支当作网盘：上传 / 删除会产生提交，不支持空文件夹",
+    icon: "github",
+    version: "1.0.0",
+    defaultDownloadMode: "redirect",
+    capabilities: { mkdir: false, rename: true, move: true, copy: true, remove: true, upload: true, range: true },
+    config: [
+      { key: "repo", label: "仓库", type: "string", required: true, placeholder: "owner/repo" },
+      { key: "ref", label: "分支 / 标签 / Commit", type: "string", placeholder: "留空使用默认分支" },
+      { key: "path", label: "仓库内目录", type: "string", default: "/", placeholder: "/", help: "只挂载仓库中的某个目录，默认 /" },
+      { key: "token", label: "Personal Access Token", type: "password", secret: true, help: "公开仓库只读可留空；上传、删除或私有仓库需填写有 repo 权限的 Token" },
+    ],
+    create: createGithubDriver,
+  },
+  {
+    name: "github-releases",
+    displayName: "GitHub Releases",
+    badge: "GitHub Releases",
+    group: "内置驱动",
+    mode: "native",
+    description: "只读挂载 GitHub 仓库的 Release：每个发布（tag）是一个文件夹，附件即文件",
+    icon: "github-releases",
+    version: "1.0.0",
+    defaultDownloadMode: "redirect",
+    capabilities: { mkdir: false, rename: false, move: false, copy: false, remove: false, upload: false, range: true },
+    config: [
+      { key: "repo", label: "仓库", type: "string", required: true, placeholder: "owner/repo" },
+      { key: "token", label: "Personal Access Token", type: "password", secret: true, help: "可选；私有仓库或避免匿名限流时填写" },
+      { key: "includePrerelease", label: "包含预发布版本", type: "boolean", default: false },
+    ],
+    create: createGithubReleasesDriver,
+  },
+  {
+    name: "autoindex",
+    displayName: "AutoIndex",
+    badge: "AutoIndex",
+    group: "内置驱动",
+    mode: "native",
+    description: "只读挂载 nginx / Apache 风格的目录索引页面（如镜像站、下载站目录）",
+    icon: "autoindex",
+    version: "1.0.0",
+    defaultDownloadMode: "redirect",
+    capabilities: { mkdir: false, rename: false, move: false, copy: false, remove: false, upload: false, range: true },
+    config: [
+      { key: "url", label: "目录地址", type: "url", required: true, placeholder: "https://mirrors.example.com/files/", help: "目录索引页地址，通常以 / 结尾" },
+      { key: "username", label: "Basic 用户名", type: "string", placeholder: "留空表示匿名访问" },
+      { key: "password", label: "Basic 密码", type: "password", secret: true },
+    ],
+    create: createAutoindexDriver,
+  },
 ];
+
+/** Native drivers + Koofr (WebDAV) + OpenList bridge presets = 83 storage types, like cf-pan. */
+export const DRIVERS = [...NATIVE_DRIVERS, KOOFR_DRIVER, ...PRESET_DRIVERS];
 
 const BY_NAME = new Map(DRIVERS.map((d) => [d.name, d]));
 

@@ -9,7 +9,7 @@ import { baseName, joinPath, normalizePath, parentPath } from "../lib/paths.js";
 
 const tokenCache = new Map();
 
-export function createOpenlistDriver({ config = {} }) {
+export function createOpenlistDriver({ config = {}, label = "OpenList" }) {
   const base = String(config.url || "").trim().replace(/\/+$/, "");
   if (!base) throw new ApiError("BAD_CONFIG", "OpenList 服务地址不能为空");
   const basePath = normalizePath(config.basePath || "/");
@@ -174,7 +174,7 @@ export function createOpenlistDriver({ config = {} }) {
 
   async function test() {
     await call("/api/fs/list", { path: basePath, password: "", page: 1, per_page: 1, refresh: false });
-    return { ok: true, info: `OpenList 连接成功（根目录 ${basePath}）` };
+    return { ok: true, info: `OpenList 连接成功（${label} · 根目录 ${basePath}）` };
   }
 
   return { list, stat, get, put, mkdir, remove, move, copy, rename, link, test };
